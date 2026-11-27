@@ -13,6 +13,7 @@
 // memory with a notice saying why; nothing is cleared. The one-tab lock is
 // the caller's: it passes mode "snapshot" when another tab holds it.
 
+import { DiskKeyError } from "../core/block-cipher.ts";
 import { BaseDisk, CowDisk, HttpBase } from "../core/block.ts";
 import { bundledBoot } from "../core/kernel.ts";
 import { coreDevices, extendDevices, type DataDiskSpec, type DeviceContext, type DeviceRegistry, type HttpDiskSpec } from "../core/devices.ts";
@@ -35,6 +36,9 @@ export const webDevices: DeviceRegistry = extendDevices(coreDevices, {
 			try {
 				return await openDataDisk({ ...common, onError: (e) => ctx.onDiskError(ctx.index, e) });
 			} catch (e) {
+				// The saved disk is there but this key does not open it: a disk
+				// in memory would hide that, and lose every change.
+				if (e instanceof DiskKeyError) throw e;
 				const err = e as Error;
 				ctx.log(`[host] data disk: not attached persistently: ${err.name}: ${err.message}`);
 				const disk = await openDataDisk({ ...common, mode: "snapshot", snapshotLimit: 0 });
