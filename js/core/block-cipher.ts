@@ -22,10 +22,14 @@ const enc = new TextEncoder();
 const own = (u: Uint8Array): Uint8Array<ArrayBuffer> =>
 	u.buffer instanceof ArrayBuffer ? u as Uint8Array<ArrayBuffer> : u.slice() as Uint8Array<ArrayBuffer>;
 
-/** The key did not decrypt the store (another key, or a damaged record). */
+/**
+ * The key did not decrypt the store (another key, or a damaged record).
+ * The message starts with "disk key: ", so it can be told apart after it
+ * crossed from a worker as text (a left-out optional disk's reason).
+ */
 export class DiskKeyError extends Error {
 	constructor(message: string) {
-		super(message);
+		super(`disk key: ${message}`);
 		this.name = "DiskKeyError";
 	}
 }

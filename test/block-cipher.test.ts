@@ -40,7 +40,7 @@ test("a changed byte, a short record, and another key are refused", async () => 
 	const c = new BlockCipher(await newKey(), "kwdisk:t");
 	const rec = await c.seal(2, block(4));
 	const bad = rec.slice();
-	bad[100] ^= 1;
+	bad[100]! ^= 1;
 	await assert.rejects(c.open(2, bad), DiskKeyError);
 	await assert.rejects(c.open(2, block(4).subarray(0, 10)), DiskKeyError);
 	const other = new BlockCipher(await newKey(), "kwdisk:t");
