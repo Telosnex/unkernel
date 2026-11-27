@@ -80,6 +80,8 @@ export interface DataDiskSpec extends SpecCommon {
 	snapshotLimit?: number;
 	/** The disk's size in bytes: a new or smaller saved disk is made or grown this large, never shrunk (openDataDisk()'s `size`). */
 	size?: number;
+	/** Encrypt the saved disk with this AES-GCM key (openDataDisk()'s `key`); it crosses to a worker as a CryptoKey and may be non-extractable. Give it a `version` of its own. */
+	key?: CryptoKey;
 }
 
 export type DiskSpec = FileDiskSpec | HttpDiskSpec | DataDiskSpec;

@@ -3,6 +3,7 @@
 // Browser disks: an image served over HTTP (read lazily with Range
 // requests) under a copy-on-write overlay that is saved in IndexedDB, and
 // the persistent data disk (an ext4 file system kept in IndexedDB).
+import { BlockCipher, DiskKeyError } from "../core/block-cipher.ts";
 import { BaseDisk, CowDisk, HttpBase, SparseBase, ZeroBase, type OverlayStore, type StoreIndex } from "../core/block.ts";
 import { DistroDisk } from "../core/distro.ts";
 import { decodeKwsparse, gunzipIfNeeded, type KwsparseImage } from "../core/kwsparse.ts";
@@ -27,6 +28,13 @@ const BLOCK = 4096;
 // or power loss, not only a closed tab or a browser crash. The cost is one
 // device flush per guest flush; "relaxed" would still keep each flush atomic
 // and in order, but could lose the newest ones.
+//
+// With a `key` (IdbStoreOptions), every record is encrypted (core/
+// block-cipher.ts) outside the transaction (a transaction that waits on
+// anything but its own requests commits early), and meta "cipher" holds a
+// sealed constant: open() refuses a store that another key encrypted, and
+// a store with records that is not encrypted, with a DiskKeyError. A store
+// opened without a key refuses an encrypted one the same way.
 
 const reqP = <T>(r: IDBRequest<T>): Promise<T> =>
 	new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
@@ -37,6 +45,8 @@ const newUid = (): string => Array.from(crypto.getRandomValues(new Uint8Array(16
 export interface IdbStoreOptions {
 	log?: ((msg: string) => void) | null;
 	durability?: IDBTransactionDurability;
+	/** Encrypt the records (AES-GCM; core/block-cipher.ts). */
+	key?: CryptoKey | null;
 }
 
 /** Overlay persistence in IndexedDB: database "kwdisk:<name>". */
@@ -45,11 +55,37 @@ export class IdbStore implements OverlayStore {
 	log: (msg: string) => void;
 	durability: IDBTransactionDurability;
 	dbp: Promise<IDBDatabase> | null = null;
+	readonly cipher: BlockCipher | null;
 
-	constructor(name: string, { log = null, durability = "strict" }: IdbStoreOptions = {}) {
+	constructor(name: string, { log = null, durability = "strict", key = null }: IdbStoreOptions = {}) {
 		this.name = `kwdisk:${name}`;
 		this.log = log ?? ((m) => console.warn(m));
 		this.durability = durability;
+		this.cipher = key ? new BlockCipher(key, this.name) : null;
+	}
+
+	/**
+	 * Before open(): check meta "cipher" against the key, in its own
+	 * read-only transaction (decrypting cannot wait inside one). Returns a
+	 * new check to save when the store has none.
+	 */
+	async #checkKey(): Promise<Uint8Array | null> {
+		const { check, reset, any } = await this.#run("meta", "readonly", async (tx) => {
+			const meta = tx.objectStore("meta");
+			const [check, reset, id] = await Promise.all([reqP(meta.get("cipher")), reqP(meta.get("reset")), reqP(meta.get("identity"))]);
+			return { check: check as Uint8Array | undefined, reset: !!reset, any: id !== undefined };
+		});
+		if (reset) return this.cipher ? this.cipher.check() : null;
+		if (!this.cipher) {
+			if (check !== undefined) throw new DiskKeyError(`${this.name}: the store is encrypted; no key was given`);
+			return null;
+		}
+		if (check !== undefined) {
+			await this.cipher.verify(check);
+			return null;
+		}
+		if (any) throw new DiskKeyError(`${this.name}: the store is not encrypted; a key was given`);
+		return this.cipher.check();
 	}
 
 	/** The open connection, reopened if the browser closed it or another version needs it. */
@@ -129,6 +165,7 @@ export class IdbStore implements OverlayStore {
 	 * written (a read-only transaction; a fresh database stays unmarked).
 	 */
 	async open(identity: string, { onMismatch = "refuse", write = true }: { onMismatch?: "clear" | "refuse"; write?: boolean } = {}): Promise<StoreIndex> {
+		const newCheck = await this.#checkKey();
 		const res = await this.#run<StoreIndex>(["blocks", "meta"], write ? "readwrite" : "readonly", async (tx) => {
 			const blocks = tx.objectStore("blocks"), meta = tx.objectStore("meta");
 			let [id, init, gen, uid0] = await Promise.all([reqP(meta.get("identity")), reqP(meta.get("initialized")),
@@ -141,6 +178,7 @@ export class IdbStore implements OverlayStore {
 				meta.clear();
 				id = init = gen = uid0 = undefined;
 			}
+			if (newCheck && write) meta.put(newCheck, "cipher");
 			if (id !== undefined && id !== identity) {
 				if (onMismatch !== "clear" || !write) return { keys: new Set(), initialized: !!init, mismatch: String(id) };
 				blocks.clear();
@@ -170,7 +208,7 @@ export class IdbStore implements OverlayStore {
 		let lo = Infinity, hi = -Infinity;
 		for (const b of blocks) { if (b < lo) lo = b; if (b > hi) hi = b; }
 		const want = new Set(blocks);
-		return this.#run("blocks", "readonly", async (tx) => {
+		const recs = await this.#run("blocks", "readonly", async (tx) => {
 			const s = tx.objectStore("blocks");
 			const out = new Map<number, Uint8Array>();
 			if (want.size === 1) {
@@ -186,10 +224,12 @@ export class IdbStore implements OverlayStore {
 			}
 			return out;
 		});
+		return this.cipher ? this.cipher.openAll(recs) : recs;
 	}
 
 	/** One transaction: put [block, data] pairs, delete block numbers, and record the write generation if given. */
 	async save(puts: Array<[number, Uint8Array]>, dels: number[] = [], meta?: { gen: number }): Promise<void> {
+		if (this.cipher) puts = await this.cipher.sealAll(puts);
 		await this.#run(meta ? ["blocks", "meta"] : "blocks", "readwrite", (tx) => {
 			const s = tx.objectStore("blocks");
 			for (const [b, v] of puts) s.put(v, b); // structured clone happens here
@@ -201,9 +241,13 @@ export class IdbStore implements OverlayStore {
 	/** One transaction: replace everything with these blocks and mark the store initialized (a new uid, generation 0). Returns the uid. */
 	async seed(entries: Iterable<[number, Uint8Array]>, identity: string): Promise<string> {
 		const uid = newUid();
+		const check = this.cipher ? await this.cipher.check() : null;
+		if (this.cipher) entries = await this.cipher.sealAll(entries);
 		await this.#run(["blocks", "meta"], "readwrite", (tx) => {
 			const s = tx.objectStore("blocks"), meta = tx.objectStore("meta");
 			s.clear();
+			if (check) meta.put(check, "cipher");
+			else meta.delete("cipher");
 			for (const [b, v] of entries) s.put(v, b);
 			meta.put(identity, "identity");
 			meta.put(true, "initialized");
@@ -216,11 +260,12 @@ export class IdbStore implements OverlayStore {
 
 	/** All records, read in one transaction (a consistent snapshot). */
 	async readAll(): Promise<Map<number, Uint8Array>> {
-		return this.#run("blocks", "readonly", async (tx) => {
+		const recs = await this.#run("blocks", "readonly", async (tx) => {
 			const s = tx.objectStore("blocks");
 			const [keys, vals] = await Promise.all([reqP(s.getAllKeys()), reqP(s.getAll())]);
 			return new Map(keys.map((k, i) => [k as number, vals[i] as Uint8Array]));
 		});
+		return this.cipher ? this.cipher.openAll(recs) : recs;
 	}
 
 	async count(): Promise<number> {
@@ -343,12 +388,14 @@ export interface DataDiskNameOptions {
 	/** Format version, default DATA_DISK_VERSION. */
 	version?: string;
 	log?: (msg: string) => void;
+	/** Encrypt the store (IdbStoreOptions.key); use a version of its own, so that no unencrypted store has its name. */
+	key?: CryptoKey | null;
 }
 
 /** The store of a data disk: database "kwdisk:<name>-<version>" and its identity. */
-export function dataDiskStore(size: number, { name = DATA_DISK_NAME, version = DATA_DISK_VERSION, log }: DataDiskNameOptions = {}): { store: IdbStore; identity: string } {
+export function dataDiskStore(size: number, { name = DATA_DISK_NAME, version = DATA_DISK_VERSION, log, key }: DataDiskNameOptions = {}): { store: IdbStore; identity: string } {
 	const id = `${name}-${version}`;
-	return { store: new IdbStore(id, { log }), identity: `${id} size=${size} bs=${BLOCK}` };
+	return { store: new IdbStore(id, { log, key }), identity: `${id} size=${size} bs=${BLOCK}` };
 }
 
 /** The size in a data disk identity of this name and version (dataDiskStore()), else undefined. */
@@ -388,12 +435,12 @@ export interface OpenDataDiskOptions extends DataDiskNameOptions {
  * page runs a snapshot of the template and says why).
  */
 export async function openDataDisk({ name = DATA_DISK_NAME, version = DATA_DISK_VERSION, template, mode = "persistent",
-	snapshotLimit = 64 * 1048576, size, log = (m) => console.warn(m), onError }: OpenDataDiskOptions): Promise<CowDisk> {
+	snapshotLimit = 64 * 1048576, size, log = (m) => console.warn(m), onError, key }: OpenDataDiskOptions): Promise<CowDisk> {
 	const tpl = "indices" in template ? template : decodeKwsparse(await gunzipIfNeeded(template));
 	if (tpl.blockSize !== BLOCK) throw new Error(`data disk template: block size ${tpl.blockSize}, need ${BLOCK}`);
 	const haveIdb = typeof indexedDB !== "undefined";
 	const want = size !== undefined && size > 0 ? Math.max(tpl.size, Math.floor(size / BLOCK) * BLOCK) : undefined;
-	const { store } = dataDiskStore(0, { name, version, log });
+	const { store } = dataDiskStore(0, { name, version, log, key });
 	const idOf = (n: number) => dataDiskStore(n, { name, version }).identity;
 
 	if (mode !== "persistent" || !haveIdb) {
@@ -465,12 +512,12 @@ async function warnOtherVersions(name: string, version: string, log: (msg: strin
  * Replace the persisted data disk with a kwsparse image (gzipped or not).
  * The disk must not be attached (or be detached, followed by a reload).
  */
-export async function importDataDisk(bytes: Uint8Array | ArrayBuffer, { name = DATA_DISK_NAME, version = DATA_DISK_VERSION, size, log }: DataDiskNameOptions & { size?: number } = {}): Promise<{ size: number; blocks: number }> {
+export async function importDataDisk(bytes: Uint8Array | ArrayBuffer, { name = DATA_DISK_NAME, version = DATA_DISK_VERSION, size, log, key }: DataDiskNameOptions & { size?: number } = {}): Promise<{ size: number; blocks: number }> {
 	const img = decodeKwsparse(await gunzipIfNeeded(bytes));
 	if (img.blockSize !== BLOCK) throw new Error(`block size ${img.blockSize}, need ${BLOCK}`);
 	if (size !== undefined && img.size !== size)
 		throw new Error(`the image is ${img.size} bytes, the data disk is ${size}`);
-	const { store, identity } = dataDiskStore(img.size, { name, version, log });
+	const { store, identity } = dataDiskStore(img.size, { name, version, log, key });
 	try {
 		await store.seed(img.indices.map((b, i) => [b, img.block(i).slice()]), identity);
 	} finally {
