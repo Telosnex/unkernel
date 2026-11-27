@@ -1,0 +1,37 @@
+# Telosnex fork only: follows upstream's releases. Daily, merges
+# pithings/unkernel's latest release into main and starts a release of
+# main when ours does not have it yet. See .github/telosnex/sync-upstream.sh.
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Start a release when needed (unchecked = only merge, and say if one is needed)
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+
+jobs:
+  sync:
+    if: github.repository == 'Telosnex/unkernel'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Merge upstream's latest release; start a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ github.event_name == 'schedule' || inputs.release }}
+        run: .github/telosnex/sync-upstream.sh
