@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The small charts of System's Overview (components/Overview.tsx) and of the
-// top bar's Resources (components/Glance.tsx), drawn as inline SVG and
+// top bar's applets (components/applets/), drawn as inline SVG and
 // plain elements, no chart library:
 // - Spark: a time series (stats.ts's history) as a line with a faint flat
 //   area under it, one or two series, over a fixed window of time ending at
@@ -9,7 +9,7 @@
 //   a gap between samples breaks the line. Its scale is fixed (0 to 100 %)
 //   or the series' peak rounded up, written at its top left. Under a pointer
 //   a crosshair and the values at that time; its accessible name says the
-//   current value and the peak. `bare` (the popover's sparklines): only the
+//   current value and the peak. `bare` (the widget's sparklines): only the
 //   lines and the base line, no scale and no crosshair. Strokes keep their
 //   width however the chart is stretched (vector-effect), so it is crisp at
 //   any size and density.
@@ -17,7 +17,7 @@
 //   free), with its parts' names and values in its accessible name.
 // - Bars: one small vertical bar per value (each CPU's share).
 // Colours: one per resource (TONE: CPU, memory, disk, network, GPU (guest
-// GL), Vulkan), the same in the Overview and the popover, for the main
+// GL), Vulkan), the same in the Overview and the applets, for the main
 // series; the muted gray for a second one; amber and red only for a meter
 // that is nearly full.
 import { useState, type CSSProperties, type PointerEvent, type ReactNode } from "react";
@@ -34,14 +34,14 @@ export interface Series {
 	area?: boolean;
 }
 
-/** Each resource's colour (its charts' main series), on the black theme. */
+/** Each resource's colour (its charts' main series). */
 export const TONE = {
 	cpu: "var(--color-accent)",
-	mem: "#b28cff",
-	disk: "#3fcfb4",
-	net: "#ff8ac6",
-	gpu: "#e6c84f",
-	vk: "#f0905a",
+	mem: "var(--tone-mem)",
+	disk: "var(--tone-disk)",
+	net: "var(--tone-net)",
+	gpu: "var(--tone-gpu)",
+	vk: "var(--tone-vk)",
 } as const;
 /** The second series of a chart (out, write). */
 export const SECOND = "var(--color-muted)";
@@ -144,8 +144,8 @@ export function Spark({ points, series, max, fmt, label, height = 52, bare = fal
 			{!bare && (max != null || peak > 0) && <span aria-hidden="true" className="pointer-events-none absolute top-0.5 left-1 font-mono text-[10px] leading-none text-faint">{fmt(top)}</span>}
 			{hp && (
 				<>
-					<span aria-hidden="true" className="pointer-events-none absolute inset-y-0 w-px bg-white/30" style={{ left: `${hx}%` }} />
-					<span aria-hidden="true" className="pointer-events-none absolute top-0.5 rounded-sm bg-black/85 px-1.5 py-0.5 font-mono text-[10.5px] leading-tight whitespace-nowrap text-fg tabular-nums ring-1 ring-line-strong"
+					<span aria-hidden="true" className="pointer-events-none absolute inset-y-0 w-px bg-ink/30" style={{ left: `${hx}%` }} />
+					<span aria-hidden="true" className="pointer-events-none absolute top-0.5 rounded-sm bg-bg/85 px-1.5 py-0.5 font-mono text-[10.5px] leading-tight whitespace-nowrap text-fg tabular-nums ring-1 ring-line-strong"
 						style={(hx > 55 ? { right: `calc(${100 - hx}% + 6px)` } : { left: `calc(${hx}% + 6px)` }) satisfies CSSProperties}>
 						<span className="text-faint">{agoSeconds(t1 - hp.t)}</span>
 						{series.map((s) => { const v = s.get(hp); return <span key={s.label} className="ml-2"><span style={{ color: s.color }}>●</span> {v != null ? fmt(v) : "–"}</span>; })}

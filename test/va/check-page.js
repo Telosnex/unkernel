@@ -14,7 +14,7 @@
 // The H.264 clips come from the harness's /h264.json: on the host, or made in
 // the guest (Debian's ffmpeg has libx264) and posted back to be kept.
 const q = new URLSearchParams(location.search);
-const { createKernel } = await import("/js/web.ts");
+const { createKernel, createCamera } = await import("/js/web.ts");
 const skip = new Set((q.get("skip") || "").split(",").filter(Boolean));
 const vectors = (q.get("vectors") || "").split(",").filter(Boolean);
 const t0 = performance.now();
@@ -42,6 +42,7 @@ async function main() {
 		va: true,
 		gpu: true,
 		...(q.has("gl") ? { gl: true } : {}),
+		...(q.has("camera") ? { camera: createCamera({ log }) } : {}),
 		worker: q.has("worker") || q.has("cpus"),
 		...(q.get("cpus") ? { cpus: Number(q.get("cpus")) } : {}),
 		memoryMiB: Number(q.get("mem") || 1024),
@@ -57,7 +58,7 @@ async function main() {
 		const r = await vm.exec("bash", ["-c", cmd], { timeout: 1200_000 });
 		const after = vm.va.stats, va = {};
 		for (const k of ["pictures", "flushes", "restarts", "replays", "failed", "errors", "reclaims", "holdFires", "fillers", "dropped", "modeSwitches", "fallbacks", "readbacks", "bytesRead", "exports", "uploads", "uploadBytes", "uploadMs", "uploadFailed",
-			"gpuUploads", "gpuUploadMs", "cpuConversions", "cpuConversionMs", "copies", "copyMs", "framesEvicted"]) va[k] = after[k] - before[k];
+			"puts", "putBytes", "gpuUploads", "gpuUploadMs", "cpuConversions", "cpuConversionMs", "copies", "copyMs", "framesEvicted"]) va[k] = after[k] - before[k];
 		va.gpuFallbacks = {};
 		for (const [k, n] of Object.entries(after.gpuFallbacks)) if (n - (before.gpuFallbacks[k] ?? 0)) va.gpuFallbacks[k] = n - (before.gpuFallbacks[k] ?? 0);
 		va.exported = after.exported;
@@ -66,7 +67,12 @@ async function main() {
 		va.colorSpace = after.contexts.at(-1)?.colorSpace ?? null;
 		// encoding (va-enc.ts): pictures, chunks, where their pixels came from, recoveries
 		va.enc = {};
-		for (const k of ["pictures", "chunks", "keyFrames", "codedBytes", "uploads", "uploadBytes", "kept", "decoded", "black", "failed", "errors", "reclaims", "flushes", "recoveries", "reconfigures"]) va.enc[k] = after.encode[k] - before.encode[k];
+		for (const k of ["pictures", "chunks", "keyFrames", "codedBytes", "uploads", "uploadBytes", "kept", "decoded", "black", "failed", "errors", "reclaims", "flushes", "recoveries", "reconfigures", "camera", "cameraFrames", "frameMs"]) va.enc[k] = after.encode[k] - before.encode[k];
+		// camera buffers (camera=1): pixels sent instead, by why; vsock bytes in; the frame store's copies
+		va.enc.cameraFallbacks = {};
+		for (const [k, n] of Object.entries(after.encode.cameraFallbacks ?? {})) if (n - (before.encode.cameraFallbacks?.[k] ?? 0)) va.enc.cameraFallbacks[k] = n - (before.encode.cameraFallbacks?.[k] ?? 0);
+		va.bytesIn = after.bytesIn - before.bytesIn;
+		if (after.camera) va.store = { taken: after.camera.taken - (before.camera?.taken ?? 0), missed: after.camera.missed - (before.camera?.missed ?? 0), copyMs: after.camera.copyMs - (before.camera?.copyMs ?? 0), ids: after.camera.ids - (before.camera?.ids ?? 0) };
 		va.modes = after.contexts.filter((c) => !before.contexts.some((b) => b.id === c.id && b.pictures === c.pictures)).map((c) => `${c.profile} ${c.mode}${c.adapter.reorder !== undefined ? ` reorder ${c.adapter.reorder}` : ""}`);
 		const s = { exitCode: r.exitCode, signal: r.signal, stdout: r.stdout, stderr: r.stderr, ms: Math.round(performance.now() - t), va };
 		const { contexts, ...totals } = vm.va.stats;
@@ -240,6 +246,7 @@ async function main() {
 	for (const mc of [h264.find((c) => c.mpv), av1.find((c) => c.mpv)]) if (!skip.has("mpv") && mc) await run(`mpv-${mc.file}`, mpv(`/tmp/va/${mc.file}`));
 	// encode (VAEntrypointEncSlice, VP9): encodeSteps below
 	if (!skip.has("encode")) await encodeSteps(vm, run, skip);
+	if (q.has("camera") && !skip.has("camera")) await cameraSteps(vm, run, skip);
 	if (q.has("gl")) await zeroSteps(vm, run, result);
 	if (q.get("cmd")) await run("cmd", q.get("cmd"));
 	result.status = vm.va.status;
@@ -296,7 +303,8 @@ const judge = (img) => {
  * vm.gl.gpu.image(), as the page's desktop has it. Steps:
  * - export-NAME: va-decode -e (-E: composed layers too) on the vectors, 30
  *   frames of the 720p clip
- * - wl-VO-HWDEC-CLIP: mpv --vo=VO --hwdec=HWDEC (vaapi, vaapi-copy) for
+ * - wl-VO-HWDEC-CLIP: mpv --vo=VO --hwdec=HWDEC (vaapi, vaapi-copy; no:
+ *   software decoding, which dmabuf-wayland hw-uploads into VA surfaces) for
  *   `mpvframes` frames (untimed, swap interval 0) in the Wayland window:
  *   its log, guest CPU time, wland's commits by GPU resource, a frame's
  *   pixels, the host's VA counters (readbacks, uploads)
@@ -379,7 +387,7 @@ async function zeroSteps(vm, run, result) {
 			want = true;
 		})();
 		const cmd = `${env}; cd /tmp/va; TIMEFORMAT='mpvtime %R %U %S'; { time ${q.get("mpvenv") || ""} timeout 900 mpv --no-config --vo=${vo} --hwdec=${hwdec} --ao=null --untimed --opengl-swapinterval=0 --frames=${frames} -v ${extra} ${clip} >/tmp/kwva-mpv.log 2>&1; } 2>&1; r=$?; ` +
-			(q.get("mpvgrep") ? `grep -E '${q.get("mpvgrep")}' /tmp/kwva-mpv.log | head -60; ` : "") + "grep -E 'Using hardware decoding|VO: \\[|vaapi|hwdec|dmabuf|interop|rror|ailed|EGL|GL_RENDERER|GL_VERSION|Exiting' /tmp/kwva-mpv.log | grep -v 'Set property' | head -80; exit $r";
+			(q.get("mpvgrep") ? `grep -E '${q.get("mpvgrep")}' /tmp/kwva-mpv.log | head -60; ` : "") + "grep -E 'Using hardware decoding|VO: \\[|vaapi|hwdec|dmabuf|interop|rror|ailed|EGL|GL_RENDERER|GL_VERSION|Exiting|autoconvert|PTS|Decoder format' /tmp/kwva-mpv.log | grep -v 'Set property' | head -80; exit $r";
 		const s = await run(name, cmd);
 		done = true;
 		await sampler;
@@ -406,6 +414,9 @@ async function zeroSteps(vm, run, result) {
 		if ((q.get("vos") || "gpu,gpu-next,dmabuf-wayland").split(",").includes("dmabuf-wayland")) {
 			await mpv("wl-dmabuf-wayland-vaapi-bbb720-h264-verify", "dmabuf-wayland", "vaapi", "bbb720-h264.mp4", "", { verify: true });
 			await mpv("wl-dmabuf-wayland-vaapi-bbb720-cpu", "dmabuf-wayland", "vaapi", "bbb720.webm", "", { cpu: true });
+			// software decoding into dmabuf-wayland: mpv's hwupload of each frame (converted to bgr0 by swscale) into a
+			// BGRX VA surface it exports; the driver sends the guest's pixels ("put"), the host writes them into the resource
+			if (!skip.has("swupload")) await mpv("wl-dmabuf-wayland-no-bbb720", "dmabuf-wayland", "no", "bbb720.webm", "", {});
 		}
 		// ffmpeg's scale_vaapi to bgr0 read back (hwdownload, not exported: converted on the host's CPU) against
 		// swscale's conversion of the same NV12 (hwdownload) with what ffmpeg's pipeline parameters ask for these
@@ -420,6 +431,17 @@ async function zeroSteps(vm, run, result) {
 					`ffmpeg ${src} -vf hwdownload,format=nv12,scale=in_color_matrix=$m:in_range=tv:out_range=pc:flags=accurate_rnd+bitexact,format=bgr0$o,format=bgr0 -f rawvideo sw.bgr0 && ls -l hw.bgr0 sw.bgr0 && echo "matrix $m, out \${o:-full}" && ` +
 					`ffmpeg -hide_banner -f rawvideo -pix_fmt bgr0 -s \${w}x\${h} -i hw.bgr0 -f rawvideo -pix_fmt bgr0 -s \${w}x\${h} -i sw.bgr0 -lavfi psnr -f null - 2>&1 | grep -o 'PSNR.*'`);
 			}
+		// the camera (--camera: the page's, Chromium's fake device) in mpv: plain (whatever ffmpeg's v4l2 input picks), each raw
+		// format at 640x480 and 1280x720 on --vo=gpu, and H.264 into --vo=dmabuf-wayland decoded by the host (--hwdec=vaapi) and in
+		// software (hw-uploaded, "put"); judged in check.mjs (mpvcam-*: what was picked, software conversions, frames/s, guest CPU)
+		if (q.has("camera") && !skip.has("cammpv")) {
+			const gl = "--gpu-context=wayland --opengl-es=yes", cam = "av://v4l2:/dev/video0", ll = "--profile=low-latency";
+			await mpv("mpvcam-gpu-plain", "gpu", "no", cam, gl);
+			for (const [w, h] of [[640, 480], [1280, 720]])
+				for (const f of ["yuv420p", "nv12", "yuyv422"]) await mpv(`mpvcam-gpu-${f}-${w}`, "gpu", "no", cam, `${gl} ${ll} --demuxer-lavf-o=input_format=${f},video_size=${w}x${h}`);
+			await mpv("mpvcam-dmabuf-wayland-vaapi-h264-1280", "dmabuf-wayland", "vaapi", cam, `${ll} --demuxer-lavf-o=input_format=h264,video_size=1280x720`);
+			await mpv("mpvcam-dmabuf-wayland-no-h264-1280", "dmabuf-wayland", "no", cam, `${ll} --demuxer-lavf-o=input_format=h264,video_size=1280x720`);
+		}
 		if (!skip.has("mpvfps")) {
 			const extra = "--gpu-context=wayland --opengl-es=yes";
 			for (const clip of ["bbb720.webm", "bbb1080.webm", "bbb720-h264.mp4", "bbb1080-h264.mp4"])
@@ -559,6 +581,44 @@ async function encodeSteps(vm, run, skip) {
 		await run(`fps-enc-source-${s}`, timed(`ffmpeg -hide_banner -benchmark ${t2(s)} -frames:v ${n} -vf format=nv12 -f null -`));
 		for (const m of ["derive", "same"]) await run(`fps-enc-va-encode-${m}-${s}`, timed(`/tmp/va-encode -d ${DRI}/kw_drv_video.so -w ${ww} -h ${hh} -n ${n} -g 30 -b 2000000 -m ${m} /tmp/enc/vae.ivf`));
 	}
+}
+
+/**
+ * The camera to the encoder (camera=1: kwcam fed by Chromium's fake camera;
+ * va.md, Camera to encoder): va-encode -c (the camera's buffers exported as
+ * dma-bufs and imported as the input surfaces, as GStreamer does) at 640x480
+ * and 1280x720 with the path on and off (KWVA_CAMERA=0: the pixels read
+ * from the dma-buf and sent), with the buffers mapped writable (sent), and
+ * once with each frame kept raw (-s, a read-only mapping) to compare with
+ * the encoded stream decoded in software (PSNR of each frame against its
+ * own raw frame and its neighbours: a wrong frame shows); GStreamer's
+ * v4l2src io-mode=dmabuf into vavp9enc (the real consumer; GST_VA_ALL_DRIVERS
+ * =1, gl=1 for its DMABuf caps) on and off, and its plain mmap io-mode and
+ * ffmpeg's v4l2 into hwupload and vp9_vaapi (the copy path) for comparison.
+ */
+async function cameraSteps(vm, run, skip) {
+	await vm.exec("sh", ["-c", "mkdir -p /tmp/cam"]);
+	// (the guest's CPU time of va-encode, user and system: bash's time)
+	const vae = (o) => `TIMEFORMAT='guest cpu %U %S'; { time ${o.env ?? ""} /tmp/va-encode -d ${DRI}/kw_drv_video.so -c /dev/video0 -w ${o.w} -h ${o.h} -n ${o.n} -r 30 -b 2000000 ${o.args ?? ""} /tmp/cam/${o.name}.ivf; } 2>&1 && ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 /tmp/cam/${o.name}.ivf`;
+	for (const [w, h] of [[640, 480], [1280, 720]]) {
+		await run(`cam-va-encode-${w}`, vae({ name: `ve${w}`, w, h, n: 90 }));
+		await run(`cam-va-encode-${w}-off`, vae({ name: `ve${w}off`, w, h, n: 90, env: "KWVA_CAMERA=0" }));
+	}
+	await run("cam-va-encode-writable", vae({ name: "wr", w: 640, h: 480, n: 30, args: "-W" }));
+	// which frame each picture is: the decoded stream against the raw frames the app held (own, the next one, the one before)
+	const S = "640x480", raw = (f) => `-f rawvideo -s ${S} -pix_fmt yuv420p -i ${f}`;
+	const psnr = (a, b, file) => `ffmpeg -v error ${raw("/tmp/cam/id-dec.yuv")} ${raw("/tmp/cam/id.yuv")} -lavfi "[0]trim=start_frame=${a},setpts=N[a];[1]trim=start_frame=${b},setpts=N[b];[a][b]psnr=stats_file=${file}" -f null - && echo "${file}: $(sed -E 's/.*psnr_avg:([0-9.inf]+).*/\\1/' ${file} | tr '\\n' ' ')"`;
+	await run("cam-identity", `${vae({ name: "id", w: 640, h: 480, n: 45, args: "-s /tmp/cam/id.yuv" })} && ffmpeg -v error -i /tmp/cam/id.ivf -f rawvideo -pix_fmt yuv420p -y /tmp/cam/id-dec.yuv && ${psnr(0, 0, "/tmp/cam/own.txt")} && ${psnr(0, 1, "/tmp/cam/next.txt")} && ${psnr(1, 0, "/tmp/cam/prev.txt")}`);
+	const t = (c) => `s=$(date +%s.%N); ${c}; r=$?; e=$(date +%s.%N); awk "BEGIN{print \\"wall \\" ($e - $s)}"; exit $r`;
+	if (!skip.has("gst")) {
+		// (dmabuf: 12 frames; GStreamer 1.26's encoder leaks every picture of an imported input, va.md: its reconstruct pool runs out at the 16th)
+		const gst = (name, io, caps, env = "", n = io === "dmabuf" ? 12 : 90) => t(`${env} GST_VA_ALL_DRIVERS=1 timeout 900 gst-launch-1.0 -q v4l2src io-mode=${io} num-buffers=${n} ! '${caps}' ! vavp9enc ! webmmux ! filesink location=/tmp/cam/${name}.webm && ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 /tmp/cam/${name}.webm`);
+		const dma = "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=NV12,width=640,height=480,framerate=30/1", sys = "video/x-raw,format=NV12,width=640,height=480,framerate=30/1";
+		await run("cam-gst-dmabuf", gst("gst", "dmabuf", dma));
+		await run("cam-gst-dmabuf-off", gst("gstoff", "dmabuf", dma, "KWVA_CAMERA=0"));
+		await run("cam-gst-mmap", gst("gstmmap", "mmap", sys));
+	}
+	await run("cam-ffmpeg", t("ffmpeg -hide_banner -loglevel warning -vaapi_device /dev/dri/renderD128 -f v4l2 -input_format nv12 -video_size 640x480 -framerate 30 -i /dev/video0 -frames:v 90 -vf hwupload -c:v vp9_vaapi -b:v 2M -y /tmp/cam/ff.webm && ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 /tmp/cam/ff.webm"));
 }
 
 /** run() with VaHost.inject() test hooks on (each [what, every]), cleared after. */

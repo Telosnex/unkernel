@@ -103,6 +103,10 @@ export interface SessionDevices {
 	gpu?: boolean;
 	/** kwshm, for the Wayland desktop (wayland.ts); absent in sessions saved before: off. */
 	shm?: boolean;
+	/** Capture on the sound card (?mic=0: none); absent in sessions saved before: off. */
+	mic?: boolean;
+	/** The camera (?cam=0: none); absent in sessions saved before: off. */
+	cam?: boolean;
 }
 
 const reqP = <T>(r: IDBRequest<T>): Promise<T> =>
@@ -195,7 +199,7 @@ export function sessionMismatch(m: SessionMeta, kernelUrl: string | null, device
 		if (was && distro && was.name === distro.name) return `it was saved on another build of the ${was.name} image (${was.url}; now ${distro.url})`;
 		return `it was saved on ${was ? `the ${was.name} image` : "no distro image"}, this boot runs ${distro ? `the ${distro.name} image` : "none"} (Options, Distro)`;
 	}
-	const names: Record<keyof SessionDevices, string> = { display: "Display", sound: "Sound", net: "Network", data: "Data disk", gl: "Guest GL", gpu: "virtio-gpu (?gpu=0)", shm: "kwshm (the Wayland desktop)" };
+	const names: Record<keyof SessionDevices, string> = { display: "Display", sound: "Sound", net: "Network", data: "Data disk", gl: "Guest GL", gpu: "virtio-gpu (?gpu=0)", shm: "kwshm (the Wayland desktop)", mic: "Microphone", cam: "Camera" };
 	for (const k of Object.keys(names) as Array<keyof SessionDevices>)
 		if (!!m.devices[k] !== !!devices[k]) return `it was saved with ${names[k]} ${m.devices[k] ? "on" : "off"} (Options)`;
 	return null;

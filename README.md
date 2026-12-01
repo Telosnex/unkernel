@@ -74,9 +74,13 @@ overlayfs, behaves as it does on a server, because it runs the same code.
 - **cgroups, namespaces, userfaultfd, fanotify and TUN**: enough for
   systemd to boot Ubuntu 26.10 to `multi-user.target`.
 - **Devices**: a [framebuffer (`/dev/fb0`), evdev keyboard, mouse and touch,
-  sound through ALSA and `/dev/dsp`](#display-input-and-sound),
-  [AF_VSOCK](#talk-over-vsock), and [shared memory](#share-memory) with the
-  host.
+  sound and a microphone through ALSA and `/dev/dsp`, a V4L2
+  camera](#display-input-and-sound), [AF_VSOCK](#talk-over-vsock),
+  [shared memory](#share-memory) with the host, a virtio-gpu with [guest
+  GL](#gl-in-the-guest-browsers) and [Vulkan](#vulkan-in-the-guest-browsers-with-webgpu)
+  on the page's WebGL2 and WebGPU, [VA-API video](#video-in-the-guest-browsers-with-webcodecs)
+  on WebCodecs, and [serial ports](#serial-ports), [Bluetooth](#bluetooth)
+  and [USB devices](#usb-devices) from Web Serial, Web Bluetooth and WebUSB.
 - **aarch64 user space**: ARMv8.0-A with FP and AdvSIMD plus the AES,
   PMULL, SHA1, SHA2, SHA512, SHA3, CRC32 and LSE atomics extensions, so
   distribution binaries and
@@ -97,7 +101,19 @@ overlayfs, behaves as it does on a server, because it runs the same code.
   way; `community` is added the first time a command needs it.
 - **Run real runtimes and tools**: Node and npm, Python, OpenSSL, curl and
   `wget`, straight from the distribution. Debian 13 boots the same way as
-  Alpine (`--distro debian`), with apt.
+  Alpine (`--distro debian`), with apt. x86-64 and i386 binaries run too,
+  through box64 on Debian and qemu-user on Alpine.
+- **Run desktop apps on the GPU** (Debian, in the browser): Wayland and X11
+  apps open as windows of the page, such as Firefox, Chromium, Zed and Xfce.
+  The guest's Mesa renders on the page's WebGL2 and its Vulkan on WebGPU,
+  enough for 3D games and for llama.cpp and Ollama, and video decodes in the
+  browser's own decoder through VA-API. The page's launcher installs and
+  starts each app.
+- **Use real hardware from a page**: boards on [serial
+  ports](#serial-ports) (esptool, arduino-cli, MicroPython through Thonny),
+  BLE devices through BlueZ ([Bluetooth](#bluetooth)), and [USB
+  devices](#usb-devices) through libusb (`adb`, `fastboot`, `dfu-util`), in
+  Chromium-based browsers.
 - **[Write graphics and sound programs](#display-input-and-sound)** against
   `/dev/fb0`, evdev and ALSA. Try `glimmer`, a tiny game with sound.
 - **[Embed Linux in your app](#-use-it-from-javascript)** with a
@@ -105,14 +121,17 @@ overlayfs, behaves as it does on a server, because it runs the same code.
   [`unkernel`](https://www.npmjs.com/package/unkernel). The same kernel file
   runs in Node and in every supported browser, optionally [in a
   worker](#run-it-in-a-worker). [Disks](#add-disks) can be local ext4 images,
-  http(s) images fetched by range, or a persistent disk in IndexedDB. The SDK
+  http(s) images fetched by range, or a persistent disk in OPFS or
+  IndexedDB. [Save a running machine](#save-and-restore-a-machine) and resume it
+  later, and [join a tailnet](#join-a-tailnet) from Node or a page. The SDK
   is MIT-licensed, and there is no closed engine or license key behind it, so
   you can ship it in your product and host it wherever you like.
 - **Talk to the guest** through [terminal sessions](#run-programs), each
   with its own pty and shell, [host directories and in-memory file
   systems](#mount-host-files) mounted in the guest, [vsock byte
   streams](#talk-over-vsock) and [zero-copy shared memory](#share-memory),
-  with no network in between.
+  with no network in between. Guest programs can call your JavaScript as
+  [host commands](#host-commands).
 - **Script and test**: [the CLI](#-run-it-from-the-terminal) types input on a
   schedule, stops on a timeout, and reports how the guest ended in its exit
   code.
@@ -171,8 +190,13 @@ wland foot
 ```
 
 Browsers can't open raw TCP sockets, so the page reaches the internet
-through a Wisp proxy. The default one accepts only known origins, so if you
-host the page somewhere else, point `?wisp=` at your own proxy.
+through a Wisp proxy, unless `?wisp=` names
+another. A guest's TCP connections go through it, and the proxy sees their
+addresses and the bytes on the wire (an HTTPS stream is opaque to it, a plain
+one is not). The default one accepts only known origins, so if you host the
+page somewhere else, build it with `KW_WISP=wss://your-proxy/` (several,
+comma-separated; a path such as `/wisp/` is on the page's own origin) or
+point `?wisp=` at your own proxy.
 
 | Browser | Status |
 | --- | --- |
@@ -260,9 +284,13 @@ at run time, with output that matches the interpreter bit for bit.
 Devices are small paravirtual drivers that talk to the JavaScript host:
 [block](#add-disks) (kwblk), [network](#add-a-network) (kwnet, with a
 user-mode TCP/IP stack in JS), [display, input and
-sound](#display-input-and-sound) (kwfb, kwinput, kwsnd),
-[vsock](#talk-over-vsock) (kwvsock) and [shared memory](#share-memory)
-(kwshm).
+sound](#display-input-and-sound) (kwfb, kwinput, kwsnd), a
+[camera](#display-input-and-sound) (kwcam, V4L2), a
+[virtio-gpu](#gl-in-the-guest-browsers) (kwvirtio),
+[vsock](#talk-over-vsock) (kwvsock), [shared memory](#share-memory)
+(kwshm), [serial ports](#serial-ports) (kwserial),
+[Bluetooth](#bluetooth) (kwbt, an HCI transport) and a [USB host
+controller](#usb-devices) (kwusb).
 
 ### 📊 Benchmarks
 
@@ -285,9 +313,20 @@ well behind native.
 - The SDK and CLI boot one CPU by default; the page boots several where
   it can (`?cpus=`). A snapshot of several CPUs (SMP), and so a session
   suspended on the page, resumes only on as many.
-- No IPv6, no UDP beyond DHCP and DNS, no inbound network connections
+- No IPv6, no ICMP beyond the gateway, no UDP on the page beyond DHCP and
+  DNS (its Wisp server carries none), no inbound network connections
   ([`vm.connect()`, `vm.fetch()`](#talk-over-vsock) and `--forward` reach
-  guest servers over vsock instead).
+  guest servers over vsock instead), except with tailnet peers when the
+  network spec has `tailscale` (`--tailscale-authkey`), and through its
+  exit node when one is chosen (`exitNode`, `--tailscale-exit-node`).
+- Over `wispBackend()`, a guest's half-close (`shutdown(SHUT_WR)`) does
+  not reach the server, so a client that waits for the server to see
+  end of file before it answers hangs (`echo hi | nc HOST PORT` against
+  such a server, an HTTP/1.0 body without Content-Length). Names resolve
+  to placeholder addresses in 198.18.0.0/15: every name resolves, a bad
+  one fails at connect time, and one address stands for each name. Pass
+  `lookup` for real answers, or use a backend of your own
+  ([Add a network](#add-a-network)).
 - No hardware breakpoints or watchpoints: `gdb`'s watchpoints are
   software ones, which single-step the program.
 - Code that runs only a few times (a large program's startup, such as
@@ -339,15 +378,76 @@ disk (labelled `kwdata`) is attached: then each distro keeps them in
 ### Add a network
 
 ```js
-import { createKernel, directBackend, wispBackend, DEFAULT_WISP_SERVERS } from "unkernel";
+import { createKernel, directBackend, wispBackend } from "unkernel";
 
 await createKernel({ net: directBackend() });                       // Node: host sockets
-await createKernel({ net: wispBackend(DEFAULT_WISP_SERVERS) });     // anywhere: a Wisp proxy
+await createKernel({ net: wispBackend("wss://wisp.example/") });    // anywhere: your Wisp proxy
 ```
 
 Networking is off unless you pass `net`. Any object with `connect` and
-`lookup` methods can carry the guest's TCP and DNS, so you can write your
-own backend.
+`lookup` methods can carry the guest's TCP and DNS (and with a `udp`
+method its UDP), so you can write your own backend; `directBackend()` and
+`wispBackend()` carry UDP too (Wisp where the server does). Wisp carries no DNS and
+no half-close ([Known limits](#-known-limits)); `wispBackend(servers, {
+lookup })` takes a resolver of your own, such as DNS over HTTPS, for real
+addresses. With `hostLoopback` in the network spec, the guest reaches the
+host's 127.0.0.1 at the gateway, 10.0.2.2.
+
+```js
+const net = fetchRoutes(wispBackend("wss://wisp.example/"), {
+  "deb.debian.org": "https://debian-mirror.example",   // http://deb.debian.org/x → https://debian-mirror.example/x
+  "api.local": (req) => Response.json({ ok: true }),   // your own handler
+});
+```
+
+`fetchRoutes(inner, routes)` answers the guest's plain-HTTP requests to the
+named hosts with the host's `fetch()` and passes everything else to `inner`
+(`undefined`: nothing else). The page uses it to fetch Debian packages from
+a CORS mirror instead of through its Wisp proxy.
+
+### Join a tailnet
+
+```js
+let state = load();                                     // the node's keys from an earlier run, if any
+const vm = await createKernel({
+  net: {
+    kind: "net",
+    backend: { kind: "direct" },                        // or { kind: "wisp", servers: "wss://wisp.example/" }
+    tailscale: { authKey: "tskey-auth-...", state, hostname: "box", exitNode: "my-server" },
+  },
+  onTailscale(e) {
+    if (e.type === "state") save(e.state);              // keep it secret: it is the node's identity
+    if (e.type === "authurl") console.log("log in at", e.url);   // no auth key: interactive login
+    if (e.type === "status") console.log(e.status.state, e.status.addresses);
+  },
+});
+vm.tailscale.setExitNode(null);                         // back to the backend; a name picks another
+```
+
+With `tailscale` in the network spec the guest joins your
+[Tailscale](https://tailscale.com) network (or a
+[headscale](https://github.com/juanfont/headscale) one: `controlURL`) from
+Node or a browser. The client is JavaScript inside the SDK, loaded only
+when the option is used: it speaks to the coordination server over a
+WebSocket and carries WireGuard over Tailscale's DERP relays, so it needs
+no UDP and no helper on the host, and every packet is relayed. The guest
+gets its 100.x address on a `tailscale0` interface, reaches the tailnet's
+devices by address or MagicDNS name, and they reach servers in the guest.
+Everything else keeps going through `backend`.
+
+`exitNode` (a device's name or 100.x address) sends all the guest's other
+IPv4 traffic and its DNS through that device instead of the backend. The
+device has to advertise itself as an exit node, be approved, and the
+tailnet's policy has to let this node use it; `status.exitNodes` lists
+the devices that qualify and `status.exitNode` says whether the chosen
+one is usable. While it is not (offline, not found, not approved) that
+traffic is refused, never sent through the backend. `acceptRoutes` adds
+the peers' subnet routes. There is no IPv6 and the tunnel's MTU is 1280.
+
+From the terminal, `npx unkernel --tailscale-authkey KEY
+--tailscale-state ts.json --tailscale-exit-node my-server` does the same
+(`--help` lists the `--tailscale-*` options); on the page it is in
+Settings, Network, Tailscale.
 
 ### Add disks
 
@@ -364,7 +464,10 @@ const vm = await createKernel({
 template the kernel carries (`bundledBoot(module).datadisk`). In the
 browser, `openHttpDisk(url)` keeps your writes in IndexedDB and
 `openDataDisk()` gives you the persistent data disk that
-[the page](#-try-it-in-the-browser) uses. Anything that implements
+[the page](#-try-it-in-the-browser) uses, in IndexedDB or, several times
+faster, in the origin private file system (`backend: "opfs"`, for a kernel
+in a worker: `{ kind: "data", template: "bundled", backend: "opfs" }`);
+`migrateDataDisk()` moves one from IndexedDB to OPFS. Anything that implements
 `BlockDevice` works too, and a disk of your own can be the root:
 `cmdline: "console=hvc0 root=/dev/wda rw"` with `initrd: null`.
 
@@ -417,6 +520,30 @@ console.log((await zipped).length);
 
 With `pty: false` the program gets pipes: `stdin`, `stdout` and `stderr`
 web streams, byte for byte.
+
+### Host commands
+
+```js
+const vm = await createKernel({
+  commands: {
+    hello: (c) => `hello ${c.args.join(" ")} from the host\n`,
+    upper: (c) => c.stdin.pipeThrough(new TextDecoderStream())
+      .pipeThrough(new TransformStream({ transform: (s, out) => out.enqueue(s.toUpperCase()) }))
+      .pipeTo(c.stdout),
+    fail: () => ({ exitCode: 3 }),
+  },
+});
+await vm.exec("sh", ["-c", "hello world | upper; fail; echo $?"]);   // "HELLO WORLD FROM THE HOST\n3\n"
+await vm.addCommand("notify", (c) => console.log(c.args));         // at any time; removeCommand() too
+```
+
+The reverse of `exec()`: each name becomes `/run/kw/bin/NAME` in the guest,
+first on `PATH`, and a guest process that runs it is a real process whose
+arguments, environment, working directory and stdio (web streams; stdin is
+read only as you read it) the function gets, with a `signal` that aborts when
+it is killed. What the function returns ends it: nothing or a number is
+its exit status, a string or bytes go to its stdout, `{ signal: "TERM" }`
+kills it, and a throw prints the message and exits 1.
 
 ### Mount host files
 
@@ -503,6 +630,65 @@ memfd that a guest program exported through `/dev/kwshm`. `views()` and
 with several CPUs and shared memory (cross-origin isolated pages, Node);
 elsewhere `read()` crosses to the kernel's worker.
 
+### Serial ports
+
+```js
+const vm = await createKernel({ serial: true });          // /dev/ttyACM0..3
+const port = await navigator.serial.requestPort();        // Web Serial, in a click handler
+vm.serial.attach(webSerialBackend(port));                 // the first free port: /dev/ttyACM0
+// in the guest: picocom -b 115200 /dev/ttyACM0, esptool, arduino-cli
+```
+
+The guest's tty settings, DTR, RTS and break go to the real port, in order
+with its writes; a speed change while it is open reopens it (Web Serial
+cannot change an open port). Unplugging or `vm.serial.detach(slot)` hangs
+up the program using it. Web Serial is in Chromium-based desktop browsers;
+`FakeSerialBackend` is a loopback for tests (the CLI's `--serial`). The page
+has Connect… in Settings > Serial ports, and a Thonny app (Tools) for
+MicroPython boards (ESP32, Raspberry Pi Pico) on those ports.
+
+### Bluetooth
+
+```js
+import { createKernel, VirtualLeController, WebBluetoothCentral } from "unkernel";
+
+const vm = await createKernel({ bluetooth: true });       // kwbt: hci0 while a controller is attached
+const central = new WebBluetoothCentral();
+await vm.bluetooth.attach(new VirtualLeController({ central })); // an emulated LE controller
+button.onclick = () => central.requestDevice();          // Web Bluetooth's chooser, from a click
+// in the guest: apt install bluez; bluetoothctl, then scan on, connect, menu gatt
+```
+
+The guest gets a real Linux Bluetooth adapter, so unmodified BlueZ
+(`bluetoothctl`, `btmgmt`, D-Bus GATT clients such as bleak) scans for,
+connects to and talks GATT with the BLE devices the page was allowed to use.
+Web Bluetooth has no HCI, so `VirtualLeController` emulates an LE controller
+and proxies each device's GATT database; pairing is left to the host's OS,
+and there is no BR/EDR, advertising or L2CAP channel beyond ATT. The kernel
+side is a plain HCI transport: `H4StreamController` passes a real
+controller's H4 through instead, and attaching another controller replaces
+hci0, as replugging a dongle does. Web Bluetooth is in Chromium-based
+browsers; `FakeGattCentral` is a scriptable central for tests (the CLI's
+`--bluetooth`). The page has Bluetooth in Settings, and a Bluetooth app (Tools) that walks a device with bluetoothctl.
+### USB devices
+
+```js
+const vm = await createKernel({ usb: true });             // a USB root hub with 4 ports
+const device = await navigator.usb.requestDevice({ filters: [] }); // WebUSB, in a click handler
+await vm.usb.attach(webUsbBackend(device));               // the guest enumerates it
+// in the guest: lsusb, adb, fastboot, dfu-util, openocd, /dev/ttyUSB0 (FTDI, CP210x, CH34x, PL2303)
+```
+
+The guest's kernel enumerates and configures the device itself; each URB
+goes to WebUSB whole (control, bulk, interrupt and isochronous transfers),
+so libusb programs work through usbfs. Interfaces WebUSB keeps from pages
+(HID, mass storage, audio, video, smart cards) are hidden from the guest.
+Unplugging or `vm.usb.detach(slot)` disconnects it. In worker mode the
+kernel's worker opens the device itself where WebUSB works in workers, so
+transfers stay off your thread.
+`FakeUsbBackend` is a test device (the CLI's `--usb`). The page has no USB
+controls yet.
+
 ### Display, input and sound
 
 ```js
@@ -546,6 +732,32 @@ Until then the latest `holdSeconds` (10) of what the guest plays are held:
 a clip that has ended by then plays whole, a stream joins live.
 `audio.muted = true` silences it. One sink serves one kernel at a time, and
 outlives it: pass it to the next kernel, or `close()` it.
+
+`soundIn` gives the card a capture substream (what `arecord` or a read of
+`/dev/dsp` records): `createAudioIn()` from `unkernel/web` is the user's
+microphone, asked for only when a guest program starts recording and let
+go when it closes the device (silence until then); anywhere else, a
+source's `read(out, rate)` fills `out` with mono samples in [-1, 1]:
+
+```js
+const vm = await createKernel({ sound: audio, soundIn: createAudioIn() });
+```
+
+`camera` gives the guest `/dev/video0` (V4L2: I420, NV12 and YUYV up to 1280x720
+at 30 frames a second, for `v4l2-ctl`, ffmpeg, GStreamer or a browser in
+the guest): `createCamera()` from `unkernel/web` is the user's camera,
+asked for only when a guest program starts streaming and let go when it
+stops (black frames until then); anywhere else, a source's `read(out,
+format)` writes the current frame in the stream's format, and `true` gives
+black frames. Where the browser's `VideoEncoder` makes H.264, the camera
+offers it too, encoded on the host, so the guest copies the stream instead
+of encoding it (`ffmpeg -f v4l2 -input_format h264 -i /dev/video0 -c:v
+copy out.mkv`), as with a webcam that encodes. The CLI's `--camera` shows
+a test pattern, `--camera=h264` also as H.264.
+
+```js
+const vm = await createKernel({ camera: createCamera() });
+```
 
 ### GL in the guest (browsers)
 
@@ -594,6 +806,48 @@ Vulkan 1.2 with Wayland, X11 and headless presentation (frames come back
 by readback); vkcube, vkmark, SDL's GPU API and GTK 4's Vulkan renderer run
 on it. Node has no WebGPU, so there `vk` is ignored with a log line.
 [vk/PROTOCOL.md](vk/PROTOCOL.md) has the design.
+
+### Video in the guest (browsers with WebCodecs)
+
+```js
+const vm = await createKernel({ distro: "/distros/debian.erofs", gl: true, gpu: true, va: true });
+await vm.exec("sudo", ["apt-get", "install", "-y", "vainfo"]);
+const r = await vm.exec("vainfo");                      // the kwva driver and the profiles it decodes
+```
+
+The base carries a VA-API driver that Debian's libva loads for the
+virtio-gpu device by itself. It hands each picture to a WebCodecs
+`VideoDecoder` on the page, so the guest's ffmpeg, mpv and Chromium decode
+VP9, H.264, AV1 and HEVC in the browser's decoder (in hardware where it has
+one), and ffmpeg's `vp9_vaapi` encodes on a `VideoEncoder`. Pictures come
+back as NV12, or with `gl` as dmabufs filled on the GPU (mpv's
+`--hwdec=vaapi --vo=dmabuf-wayland`). `vm.va.status` lists what is offered.
+Node has no WebCodecs, so there `va` is ignored with a log line.
+[va/PROTOCOL.md](va/PROTOCOL.md) has the design.
+
+### Save and restore a machine
+
+```js
+import { createKernel, decodeSnapshot, encodeSnapshot } from "unkernel";
+
+const sh = await vm.spawn("sh", [], { detachable: true });   // survives the restore
+await vm.snapshot({ commit: (snap) => writeFile("vm.snap", encodeSnapshot(snap)) });   // stored, then stopped
+
+const snap = decodeSnapshot(await readFile("vm.snap"));
+const restored = await createKernel({ distro, restore: snap });   // same kernel, disks and devices
+const again = await restored.attach(snap.ttys[0]);
+```
+
+The kernel parks every task, so a snapshot is the guest's memory (free
+pages and, when it stops, the clean file cache left out: the idle base
+shell in a 2 GiB guest saved to 46 MiB on 2026-11-30) plus a few host values. `snapshot()` alone lets
+the machine run on, `{ stop: true }` stops it, and `{ commit }` stops it only
+once the snapshot is stored, so a failed save never loses the machine.
+Disks are not copied: a restore needs the same disks, unwritten since, and
+the same devices and CPU count, or `createKernel()` rejects with the reason.
+Host mounts and detachable sessions survive; other vsock sessions and TCP
+connections are reset. The CLI's `--input '{save=FILE}'` and `--restore
+FILE` use it, and the page suspends a session with it.
 
 ### Run it in a worker
 

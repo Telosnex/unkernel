@@ -508,9 +508,8 @@ jobs:
 
       # Every release goes to the dist-tag latest. npm refuses to publish a
       # semver prerelease (every generated version) without an explicit
-      # --tag, hence the flag.
-      # Only upstream publishes the npm package; a fork (Telosnex/unkernel)
-      # releases on GitHub only.
+      # --tag, hence the flag. Only this repository publishes the package: a
+      # fork that runs the workflow releases on GitHub only.
       - name: Publish to npm
         if: github.repository == 'pithings/unkernel'
         env:

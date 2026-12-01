@@ -3,7 +3,7 @@
 // The page's two system apps as desktop windows (wm.ts), in place of the old
 // modal System dialog: Settings (what the user changes or acts on: the
 // options grouped as Machine, Distro, Storage, Network, Display and sound and
-// Session, the desktop's look (Desktop, applied at once), the data disk's actions, the preview, the keyboard shortcuts,
+// Session, the serial ports and Bluetooth (applied at once), the desktop's look (Desktop, applied at once), the data disk's actions, the preview, the keyboard shortcuts,
 // About) and System (information only: the state and boot stages,
 // the environment checks, the kernel log, the errors and Copy diagnostics).
 // Their components are components/Settings.tsx and SystemInfo.tsx, rendered by
@@ -44,7 +44,7 @@ import { isVisible, useWm, wm, wm$ } from "./wm.ts";
 export type AppId = "settings" | "system";
 
 export const SECTION_APP: Record<Tab, AppId> = {
-	boot: "settings", distro: "settings", storage: "settings", network: "settings", display: "settings", desktop: "settings", session: "settings",
+	boot: "settings", distro: "settings", storage: "settings", network: "settings", display: "settings", serial: "settings", bluetooth: "settings", usb: "settings", desktop: "settings", session: "settings",
 	keys: "settings", about: "settings", guest: "settings",
 	status: "system", env: "system", log: "system", errors: "system",
 };

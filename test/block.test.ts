@@ -695,25 +695,29 @@ test("readDistroHeader: a 136-byte header adds background; the 128-byte one has 
 	assert.equal(readDistroHeader(head(136, 72 * MiB, 3 * MiB, 20 * MiB).subarray(0, 128))?.background, 0);
 });
 
-test("HttpBase background: once the image was read and the boot is quiet, [prefetch, background) comes in sequential pieces; reads in it need no request", async () => {
+test("HttpBase background: only once the guest reads in it, [prefetch, background) comes in sequential pieces; reads in it need no request", async () => {
 	const MiB = 1024 * KiB;
 	const s = await rangeServer(8 * MiB);
 	try {
 		const b = await HttpBase.open(s.url, { prefetch: MiB, background: 6 * MiB, maxRequest: 2 * MiB, readAhead: false });
 		assert.equal(b.stats.background, 6 * MiB);
-		// Not before the first read (an image opened while its kernel loads), however long that takes.
+		// Not for reads in the prefetch or past the warm set (a boot, other files), however long it waits.
+		await b.read(4096, 4096);
+		await b.read(7 * MiB, 4096);
 		await new Promise((r) => setTimeout(r, 1600));
 		assert.equal(b.stats.backgroundState as string, "waiting");
-		assert.deepEqual(s.ranges, [[0, CS], [CS, MiB]]);
-		await b.read(4096, 4096);
+		assert.deepEqual(s.ranges, [[0, CS], [CS, MiB], [7 * MiB, 7 * MiB + CS]]);
+		// A read in it starts it right away: its own chunk comes lazily, the tier skips that one.
+		await b.read(MiB + 4096, 4096);
 		const t0 = Date.now();
 		while (b.stats.backgroundState !== "done") {
 			assert.ok(!["failed", "skipped"].includes(b.stats.backgroundState), b.stats.backgroundState);
 			assert.ok(Date.now() - t0 < 10000, `background: ${b.stats.backgroundState}`);
 			await new Promise((r) => setTimeout(r, 50));
 		}
-		assert.deepEqual(s.ranges, [[0, CS], [CS, MiB], [MiB, 3 * MiB], [3 * MiB, 5 * MiB], [5 * MiB, 6 * MiB]]);
-		assert.equal(b.stats.backgroundBytes, 5 * MiB);
+		assert.deepEqual(s.ranges.slice(3).sort((x, y) => x[0] - y[0]),
+			[[MiB, MiB + CS], [MiB + CS, 3 * MiB], [3 * MiB, 5 * MiB], [5 * MiB, 6 * MiB]]);
+		assert.equal(b.stats.backgroundBytes, 5 * MiB - CS);
 		const n = s.ranges.length;
 		for (const off of [MiB, 3 * MiB - 100, 6 * MiB - 4096]) {
 			const got = b.read(off, 4096);
@@ -731,26 +735,27 @@ test("HttpBase background: once the image was read and the boot is quiet, [prefe
 	}
 });
 
-test("HttpBase background: it waits while reads keep the image busy, and skips chunks a read fetched", async () => {
+test("HttpBase background: a read in it before the prefetch settled starts it after the prefetch, and the tier skips chunks reads fetched", async () => {
 	const MiB = 1024 * KiB;
-	const s = await rangeServer(8 * MiB);
+	let release!: () => void;
+	const gate = new Promise<void>((r) => (release = r));
+	const s = await rangeServer(8 * MiB, { hold: (start) => (start === CS ? gate : undefined) });
 	try {
-		const b = await HttpBase.open(s.url, { prefetch: false, background: 4 * MiB, maxRequest: 4 * MiB, readAhead: false });
-		// A read every 300 ms for 1.5 s: the tier must not start meanwhile.
-		for (let i = 0; i < 5; i++) {
-			await b.read((i + 1) * CS, 4096);
-			await new Promise((r) => setTimeout(r, 300));
-			assert.equal(b.stats.backgroundState, "waiting");
-		}
+		const b = await HttpBase.open(s.url, { prefetch: MiB, background: 4 * MiB, maxRequest: 4 * MiB, readAhead: false });
+		for (let i = 0; i < 4; i++) await b.read(MiB + i * CS, 4096);
+		await new Promise((r) => setTimeout(r, 300));
+		assert.equal(b.stats.backgroundState as string, "waiting");
+		release();
 		const t0 = Date.now();
 		while (b.stats.backgroundState !== "done") {
 			assert.ok(Date.now() - t0 < 10000, `background: ${b.stats.backgroundState}`);
 			await new Promise((r) => setTimeout(r, 50));
 		}
-		// Chunks 1-5 came lazily: the tier asks only for chunks 6-15.
-		assert.deepEqual(s.ranges.at(-1), [6 * CS, 4 * MiB]);
+		// Chunks 4-7 came lazily: the tier asks only for chunks 8-15.
+		assert.deepEqual(s.ranges.at(-1), [MiB + 4 * CS, 4 * MiB]);
 		assert.deepEqual(b.read(4 * MiB - 4096, 4096), s.img.subarray(4 * MiB - 4096, 4 * MiB));
 	} finally {
+		release();
 		await s.close();
 	}
 });

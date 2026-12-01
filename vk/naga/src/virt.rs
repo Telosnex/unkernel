@@ -56,7 +56,7 @@ use naga::{
 	AddressSpace, ArraySize, Barrier, Block, BuiltIn, Binding, Expression, Function, Handle, Literal, LocalVariable, Module, Scalar, Span, Statement,
 	Type, TypeInner, VectorSize,
 };
-use std::collections::{HashMap, HashSet};
+use crate::{HashMap, HashSet};
 
 type H = Handle<Expression>;
 
@@ -424,7 +424,7 @@ pub fn virtualize(module: &mut Module, info: &naga::valid::ModuleInfo, l: &Limit
 	}
 	let uargs: Vec<u32> = (0..f.arguments.len() as u32).filter(|i| !perv.iter().any(|p| p.0 == *i)).collect();
 	let uni = Uniformity::new(module, f, &body, &uargs);
-	let mut an = Analysis { def: HashMap::new(), regions: Vec::new(), spill: Vec::new(), level_uses: Vec::new(), nu: uni.nu.clone(), nu_jump_bad: false };
+	let mut an = Analysis { def: HashMap::default(), regions: Vec::new(), spill: Vec::new(), level_uses: Vec::new(), nu: uni.nu.clone(), nu_jump_bad: false };
 	if an.block(&ctx, &body, Tgt::default()).is_none() {
 		return Err("an operation this pass does not handle".into());
 	}
@@ -432,10 +432,10 @@ pub fn virtualize(module: &mut Module, info: &naga::valid::ModuleInfo, l: &Limit
 		return Err("a break or continue around barriers that may differ between invocations".into());
 	}
 	// classify foreign uses: values from another region are spilled, pointers recomputed
-	let mut spill: HashSet<H> = HashSet::new();
+	let mut spill: HashSet<H> = HashSet::default();
 	for (r, ri) in an.regions.iter().enumerate() {
 		let mut stack: Vec<H> = ri.uses.clone();
-		let mut seen = HashSet::new();
+		let mut seen = HashSet::default();
 		while let Some(h) = stack.pop() {
 			if !seen.insert(h) {
 				continue;
@@ -483,7 +483,7 @@ pub fn virtualize(module: &mut Module, info: &naga::valid::ModuleInfo, l: &Limit
 	let u32t = module.types.insert(Type { name: None, inner: TypeInner::Scalar(Scalar::U32) }, Span::UNDEFINED);
 	let boolt = module.types.insert(Type { name: None, inner: TypeInner::Scalar(Scalar::BOOL) }, Span::UNDEFINED);
 	let v3 = module.types.insert(Type { name: None, inner: TypeInner::Vector { size: VectorSize::Tri, scalar: Scalar::U32 } }, Span::UNDEFINED);
-	let mut b = Builder { module, k, ex: naga::Arena::new(), locals: old.local_variables.clone(), glob: HashMap::new(), lits: HashMap::new(), v3, layouter: naga::proc::Layouter::default() };
+	let mut b = Builder { module, k, ex: naga::Arena::new(), locals: old.local_variables.clone(), glob: HashMap::default(), lits: HashMap::default(), v3, layouter: naga::proc::Layouter::default() };
 	// every function variable becomes one per virtual invocation
 	let lhs: Vec<Handle<LocalVariable>> = b.locals.iter().map(|(h, _)| h).collect();
 	for lh in lhs {
@@ -506,7 +506,7 @@ pub fn virtualize(module: &mut Module, info: &naga::valid::ModuleInfo, l: &Limit
 	// new locals
 	let Some(kv) = b.local("kwvk_v", u32t) else { return Err("a type it cannot keep per invocation".into()) };
 	let Some(kjump) = b.local("kwvk_jump", boolt) else { return Err("a type it cannot keep per invocation".into()) };
-	let mut sp: HashMap<H, Handle<LocalVariable>> = HashMap::new();
+	let mut sp: HashMap<H, Handle<LocalVariable>> = HashMap::default();
 	for (h, tr) in spill_ty {
 		let t = match tr {
 			naga::proc::TypeResolution::Handle(t) => t,
@@ -543,7 +543,7 @@ pub fn virtualize(module: &mut Module, info: &naga::valid::ModuleInfo, l: &Limit
 			b.glob.insert(h, n);
 		}
 	}
-	let mut lv: HashMap<Handle<LocalVariable>, H> = HashMap::new();
+	let mut lv: HashMap<Handle<LocalVariable>, H> = HashMap::default();
 	for (lh, _) in b.locals.iter() {
 		lv.insert(lh, b.ex.append(Expression::LocalVariable(lh), Span::UNDEFINED));
 	}
@@ -635,7 +635,7 @@ struct Uniformity<'a> {
 
 impl<'a> Uniformity<'a> {
 	fn new(m: &'a Module, f: &'a Function, body: &Block, args: &'a [u32]) -> Self {
-		let mut u = Uniformity { m, f, args, local: vec![true; f.local_variables.len()], nu: HashSet::new() };
+		let mut u = Uniformity { m, f, args, local: vec![true; f.local_variables.len()], nu: HashSet::default() };
 		loop {
 			let mut bad = Vec::new();
 			let _ = u.stores(body, true, &mut bad, &mut Vec::new());
@@ -968,7 +968,7 @@ impl Rebuild<'_, '_> {
 		let done = self.add(Expression::Binary { op: naga::BinaryOperator::GreaterEqual, left: vv, right: kk });
 		self.emit_from(&mut body, st);
 		body.push(Statement::If { condition: done, accept: Block::from_vec(vec![Statement::Break]), reject: Block::new() }, Span::UNDEFINED);
-		let mut rc = RegionCopy { map: HashMap::new(), vv, brk, cnt, wrapped: ri.jumps_out };
+		let mut rc = RegionCopy { map: HashMap::default(), vv, brk, cnt, wrapped: ri.jumps_out };
 		// per-v builtins, variables, spilled values, recomputed pointers
 		let st = self.b.ex.len();
 		let mut lidv = None;

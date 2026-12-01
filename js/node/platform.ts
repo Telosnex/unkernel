@@ -15,6 +15,7 @@ import type { DiskSpec } from "../core/devices.ts";
 import type { Platform } from "../core/instance.ts";
 import { BootError } from "../core/load.ts";
 import { nodeDevices } from "./devices.ts";
+import { loadTailscale } from "../core/tailscale-load.ts";
 import { spawnNodeCpu } from "./cpu.ts";
 import { spawnNodeSampler } from "./sampler.ts";
 import { spawnNodeWorker } from "./worker.ts";
@@ -58,5 +59,7 @@ export function nodePlatform(bundledKernel: URL): Platform {
 		absoluteUrl: (src) => pathToFileURL(resolve(src)).href,
 		devices: nodeDevices,
 		distroSpec: nodeDistroSpec,
+		// net.tailscale: the client is a chunk of its own, imported only then.
+		tailscale: loadTailscale,
 	};
 }

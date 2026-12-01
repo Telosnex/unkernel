@@ -414,6 +414,10 @@ for (const name of ["alpine", "debian"]) {
 				assert.equal(d.exitCode, 127, d.stderr);
 				assert.match(d.stderr, /docker: sudo apt-get install docker\.io docker-cli crun/);
 				assert.match(d.stderr, /docker: installing docker\.io, docker-cli and crun failed/);
+				const dockerConfig = JSON.parse(await asRoot(vm, "cat /etc/docker/daemon.json"));
+				assert.equal(dockerConfig.ip6tables, false);
+				assert.equal(Object.hasOwn(dockerConfig, "bridge"), false);
+				assert.equal(Object.hasOwn(dockerConfig, "iptables"), false);
 				// Both ran apt-get as root.
 				assert.equal(await sh(vm, "cat /tmp/kw-apt.log"), [
 					"0 install -y -q --no-install-recommends ripgrep",

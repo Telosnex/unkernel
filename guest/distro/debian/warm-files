@@ -3,7 +3,7 @@
 # What the first commands after the prompt read in the debian image (the
 # warm set: KW_WARM_SCRIPT in its build.sh), past the boot set: these
 # files follow boot-files in debian.erofs, and the SDK fetches them in the
-# background once the boot is done (guest/lib/image.sh). Recorded by
+# background once the guest reads one (guest/lib/image.sh). Recorded by
 # KW_DISTRO_TRACE=1 guest/build.sh distro debian; do not edit by hand.
 etc/apt/apt.conf.d/01autoremove
 etc/apt/apt.conf.d/70debconf
@@ -46,4 +46,3 @@ usr/lib/aarch64-linux-gnu/libcrypto.so.3
 usr/lib/aarch64-linux-gnu/libssl.so.3
 usr/lib/aarch64-linux-gnu/libstdc++.so.6.0.33
 usr/lib/aarch64-linux-gnu/libsystemd.so.0.40.0
-var/cache/apt/srcpkgcache.bin

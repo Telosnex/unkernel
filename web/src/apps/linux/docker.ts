@@ -4,8 +4,7 @@
 // (/usr/local/bin/docker, .agents/kernel/guest.md, Docker) installs
 // docker.io, docker-cli and crun on its first call (about 45 MB, through
 // sudo), writes a daemon.json that fits the kernel and starts dockerd, so
-// this demo only runs docker. Containers use the guest's network (the shim
-// adds --network host). The window stays open for more docker commands.
+// this demo only runs docker. The window stays open for more docker commands.
 import type { TerminalApp } from "../types.ts";
 
 export default {

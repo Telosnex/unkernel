@@ -17,11 +17,14 @@ Run the row for what you changed, and no more.
 | JIT control flow, regions, budget or polls | the row above; `zig build test -Dkwemu-a64-fuzz=20000` (the A64 block fuzz; a64/jit.md) |
 | Base initramfs, kw layer, distro images (`guest/`) | `KW_BASE_OUT=/tmp/b kernel/build.sh base`, `KW_BASE_OUT=/tmp/b KW_DISTRO_OUT=/tmp/d guest/build.sh distro`, then `UNKERNEL_TEST_BASE_KERNEL=/tmp/b/unkernel.wasm UNKERNEL_TEST_DISTRO_DIR=/tmp/d pnpm test:distro` and `UNKERNEL_TEST_KERNEL=/tmp/b/unkernel.wasm UNKERNEL_TEST_DISTRO_DIR=/tmp/d pnpm test:api` (or the same in place: `kernel/build.sh base`, `kernel/build.sh distro`, `pnpm test:distro`, `pnpm test:api`); `UNKERNEL_TEST_DISTRO_FORMAT=ext4` for the ext4 images; optional: `node js/cli.ts --timeout 120 --input '{8}uname -a; apk --version\n{2}poweroff\n'` |
 | distros.json, `fetchDistro()` (`guest/tools/distros-json.mjs`, `js/node/distro-fetch.ts`) | `guest/build.sh index` (with the same `KW_BASE_OUT`/`KW_DISTRO_OUT` as the build); `pnpm build`, then the downloader against a local copy of the release (below, SDK row) |
-| Display, input, sound (kwfb, kwinput, kwsnd) | `pnpm test:api`; optional: `node test/glimmer-check.mjs --run` |
+| Display, input, sound (kwfb, kwinput, kwsnd) | `pnpm test:api`; optional: `node test/glimmer-check.mjs --run`; for capture `node test/mic-check.mjs` (the page's microphone in headless Chromium) |
+| Camera (kwcam, `js/core/camera*.ts`, `js/web/camera*.ts`) | `pnpm test:camera` (with `test/camera-h264.test.ts`: H.264, the chunk ring, the encoder driver on stand-ins); `node --test --test-name-pattern="camera\|H\.264" test/api.test.ts` (and with `UNKERNEL_TEST_CPUS=2`); `node test/camera-check.mjs` (the page's camera in headless Chromium, H.264 through its OpenH264 too; `KW_KERNEL=BUNDLE` for a bundle beside the main one); the camera to the VA-API encoder: `node --test test/va-camera.test.ts` and `node test/va/check.mjs --gl --camera --disk vendor/build/va/debian-va-apps.img --skip vainfo,vadecode,ffmpeg,recover,fps,mpv,h264,modes,av1,encode,export,wland,bgr0,mpvfps` (and `--worker`; va.md, Testing); a real consumer: `v4l2-compliance -s 10` from Alpine's v4l-utils (community) under `--camera` (57 of 57, 2026-11-29); H.264 under `--camera=h264` in a Debian guest (v4l-utils, ffmpeg, GStreamer's good and bad plugins): `v4l2-compliance -s 10` with YUYV and with H.264 set, and `-s 10 -f` (57 and 129 of 129), `ffmpeg -f v4l2 -input_format h264 -video_size 1280x720 -i /dev/video0 -t 5 -c:v copy out.mkv` (and to mp4, and with `-f alsa -i default -c:a aac` under `--sound-in`: the streams' durations agree) checked with `ffprobe -count_frames` and `ffmpeg -xerror -i out.mkv -f null -`, `gst-launch-1.0 v4l2src ! video/x-h264 ! h264parse ! matroskamux` |
 | kwvirtio, virtio-gpu (`js/core/virtio*.ts`) | the kernel row; `node test/gpu/check.mjs` (a dumb-buffer KMS client against the host's frame, a refused and a restored snapshot, display size changes heard by `test/gpu/kms-hotplug.c` inline and in worker mode), `node test/gpu/flip-check.mjs BUNDLE 120 30` (page flips and DIRTYFB at 60 Hz, the idle tail); for SMP paths `--cpus 2 --pin 1`; 3D (`js/core/gl-gpu.ts`, `kw_vgpu_*`): `node test/gl/unkernel-check.mjs --drm` (headless Chromium; gl.md, Testing) |
+| Bluetooth (kwbt, `js/core/bluetooth*.ts`, `js/web/bluetooth.ts`) | `pnpm typecheck`; `pnpm test:bluetooth` (the host's unit tests, then `test/bluetooth/kwbt.c` on the kernel, UP and 2 CPUs); BlueZ against the CLI's `--bluetooth` peripheral in Debian after `apt install bluez`: `bluetoothctl` scan on, connect, `menu gatt` list-attributes, read, write, notify on (kernel/devices.md, kwbt) |
+| USB (kwusb, `js/core/usb*.ts`, `js/web/usb.ts`) | `pnpm test:usb` (the host's unit tests, `test/usb-host.test.ts`, and the kernel end to end, `test/usb.test.ts`: UP, and 2 CPUs in worker mode); `pnpm test:serial` and `pnpm typecheck` |
 | Block, ext4, data disk | `pnpm test:block` |
 | SDK (`js/`) | `pnpm typecheck`; `pnpm test:api` |
-| Web Audio sink (`js/web/audio.ts`) | `pnpm typecheck`; `pnpm test:audio` |
+| Web Audio sink and microphone (`js/web/audio.ts`, `audio-in.ts`, `js/core/sound-in-ring.ts`) | `pnpm typecheck`; `pnpm test:audio`; for the microphone `node test/mic-check.mjs` |
 | Host file systems (9p, `kw9p`) | `pnpm test:9p`; `pnpm test:api` (after a kw9p change, `kernel/build.sh base` first) |
 | Inbound to the guest (`vm.connect`, `vm.fetch`, `websocketOver`, kwtty CONNECT, `--forward`), kwtty's detachable sessions (`vm.attach`) | `pnpm test:http`; `pnpm test:ws`; `pnpm test:tty`; `pnpm test:api` (after a kwtty change, `kernel/build.sh base` first) |
 | Network | `pnpm test:net` |
@@ -46,7 +49,7 @@ guest in `test/guest/a64/` plus entries in `build.zig` (`a64_guests`) and
 `guest/src/test/kwtest.c`. A separate static guest program goes into
 `guest/src/`, the `tools` list of `guest/base/build.sh` and the table
 in `guest/src/kwbox.c` (the layer's tools are one program), or into
-`guest/src/test/` and the `kwtest kwbench` loop if it is only for tests (those, and abitest, stay out of release bundles; base-test.cpio
+`guest/src/test/` and the `kwtest kwbench kwrec kwcap` loop if it is only for tests (those, and abitest, stay out of release bundles; base-test.cpio
 always has them).
 
 ## Full matrix
@@ -63,7 +66,7 @@ contains changes to that area.
 | Anything a real userland sees | `node js/cli.ts --timeout 120 --input '{8}uname -a; apk --version\n{2}poweroff\n'`; `pnpm test:distro` |
 | Debian image, or anything glibc sees | `kernel/build.sh distro debian`; `node js/cli.ts --distro debian --timeout 180 --input '{10}getconf GNU_LIBC_VERSION; apt --version; dpkg -l \| wc -l\n{4}poweroff\n'` (exit 0); with a network, also `apt-get update` and an `apt-get install` |
 | Data disk, overlay root (`block.ts`, `kwsparse.ts`, `web/src/data.ts`, the base's `/init`, `kw-overlay`, `data-stop`) | `pnpm test:block`; `pnpm test:distro` (persistence, safe mode, `kw.root=initramfs`, `kw-overlay discard`, an image change, two distros on one disk); `pnpm test:api` (its data disk tests); `node js/cli.ts --data /tmp/d.img --timeout 120 --input '{10}ls /data /data/distros\n{2}{sync}{2}poweroff\n'` (`sync: block flush after`, a clean exit; delete the image afterwards) |
-| Network (SDK or kwnet) | `pnpm test:net`; `UNKERNEL_TEST_WISP=1 node --test test/api.test.ts` |
+| Network (SDK or kwnet) | `pnpm test:net`; `UNKERNEL_TEST_WISP=wss://wisp.unkernel.dev:6680/ node --test test/api.test.ts` (sends `Origin: http://localhost`) |
 | SDK (`js/`, `package.json`, `build.config.ts`) | `pnpm typecheck`; `pnpm test:tty`; `pnpm test:http`; `pnpm test:9p`; `pnpm test:api`; `pnpm test:distro`; `pnpm build`, then the kwtest and userland rows with `node dist/cli.mjs`, `UNKERNEL_DIST=1 node --test test/api.test.ts`, and `npm pack --dry-run`; after a change to `fetchDistro()` or the CLI's `--distro`, the installed package (`npm pack`, unpacked elsewhere) against a local copy of a release (a static server over a directory with `distros.json` and the images, `UNKERNEL_RELEASE_URL=http://127.0.0.1:PORT/ UNKERNEL_CACHE_DIR=/tmp/c node PKG/dist/cli.mjs`): a download, a second run from the cache, a corrupted cache file downloaded again, and the server stopped (an error naming `--distro none` without a cache, the cached image with one) |
 | Host file systems (`fs.ts`, `9p.ts`, `memfs.ts`, `mounts.ts`, `nodefs.ts`, `kw9p.c`) | after a kw9p change `kernel/build.sh base`; `pnpm test:9p`; `pnpm test:api`; `node test/9p-bench.ts` and with `--worker`, against js.md's table |
 | Page (`web/`) | `pnpm typecheck:web`; `node --test web/test/open.test.ts`; `pnpm build:web` (it uses a local build when there is one, else the newest release's base bundle and distro images, and refuses a release without them or of another kwemu ABI; web.md, The page's kernel and distro images) |
@@ -167,7 +170,8 @@ the tty, http and 9p tests, `pnpm test:distro`, and kwtest and the api
 tests on the built package (none of these needs a network: the images
 come from the build). The package must hold no image or initramfs and
 stay under 20 MB packed (4.7 MB, 11.4 MB unpacked, 2026-11-19, a dry run
-of the step). A release publishes the tarball to npm and a GitHub release
+of the step). A release publishes the tarball to npm (from
+pithings/unkernel only: a fork's run skips it) and a GitHub release
 (tag `v<version>`, the version stamped into package.json) with the
 tarball, `unkernel.wasm`, `distros.json` and the images it names
 (`alpine.erofs`, `debian.erofs`; not the `.ext4`, `.tar` or `.id` files),

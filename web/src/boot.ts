@@ -22,13 +22,16 @@
 // prefetch) runs only on Alpine. A machine the user has used is suspended by
 // itself when the tab stays hidden (?autosuspend=, phones by default) and
 // resumed when it is shown, and closing the page asks first (autosuspend.ts).
+// With the Tailscale option (?tailscale=1) the network is a spec with the
+// node (tailscale.ts) in both modes; a node that cannot start leaves the boot
+// with the Wisp network only.
 import "@wterm/dom/src/terminal.css";
 import { WTerm } from "@wterm/dom";
 import { prefetchApkIndexes } from "./apk.ts";
 import { autoHide } from "./autohide.ts";
 import { AUTO_SUSPEND_HOLD_MS, AutoSuspend, AutoSuspendSkip, LEAVE_OFFER_MS, LEAVE_STAYED_MS, Pause, SuspendSaveError, allowLeave, autoSuspendLabel, pageLeaving, quietStart, resumeAskedFor, resumeChoice, resumedNote, sessionRoom, wantLeavePrompt, type SuspendFacts } from "./autosuspend.ts";
 import { CPUS_ONCE_KEY, GL_DISTROS, INLINE_ONCE_KEY, REPO, UP_ONCE_KEY, dataSizeCap, vkAdapterBlocker } from "./config.ts";
-import { attachDataDisk, detachDataDisk, downloadKwsparse, exportDataDisk, importDataDisk, resetDataDisk, storageState, acquireDiskLock, type DataAttach } from "./data.ts";
+import { OTHER_TAB, attachDataDisk, dataStores, detachDataDisk, diskLockFreed, downloadKwsparse, exportDataDisk, importDataDisk, resetDataDisk, resetOpfsDataDisk, runDataJob, storageState, acquireDiskLock, type DataAttach, type DiskLock } from "./data.ts";
 import { createDisplayUi } from "./display.ts";
 import { isPageChrome, ownsKeys } from "./focus.ts";
 import { agoSince, capitalize, fmtMiB, fmtS, fmtSize, plural } from "./format.ts";
@@ -36,6 +39,7 @@ import { KW } from "./kw.ts";
 import { showcaseFromUrl, waitPort } from "./launcher.ts";
 import { browserNet, browserNetSpec } from "./net.ts";
 import { openCommand } from "./open.ts";
+import { store } from "./prefs.ts";
 import { attachPreview, closePreview, openPreview, previewState, previewSupported, previewUrl } from "./preview.ts";
 import { isRunning, isStopped, ui$ } from "./store.ts";
 import { currentTerminal } from "./termtabs.ts";
@@ -45,10 +49,15 @@ import { dropLegacyScope } from "./sw.ts";
 import { clearResumeRequest, setResumeRequest, takeResumeRequest } from "./ui.ts";
 import { createTerminals, ctrlCInterrupts, pasteText, setTermFont, termText, TERM_OPTIONS } from "./wterms.ts";
 import { attachWayland, waylandApi } from "./wayland.ts";
+import { attachTailscale, onTailscaleEvent, tailscaleCheck, tailscaleSpec } from "./tailscale.ts";
+import { attachSerial } from "./serial.ts";
+import { attachBluetooth } from "./bluetooth.ts";
+import { attachUsb } from "./usb.ts";
+import { cameraIn, micIn, soundOut } from "./media.ts";
 import {
-	BootError, ConsoleRouter, KernelInstance, SnapshotCommitError, WorkerKernel, bundledBoot, createAudioOut, createKernel, loadKernelModule, openDistroDisk, serveWasiPrograms, snapshotDiskMismatch,
-	type BlockDevice, type DistroDisk, type BootProgress, type DiskSpec, type DiskState, type DownloadProgress, type Kernel, type KernelHandle, type KernelSnapshot, type SnapshotHoldDecision,
-	type GlStats, type VirglTotals,
+	BootError, ConsoleRouter, KernelInstance, SnapshotCommitError, WorkerKernel, bundledBoot, createKernel,dataDiskInfo, fenceDataDisk, loadKernelModule, openDistroDisk, opfsAvailable, serveWasiPrograms, snapshotDiskMismatch,
+	type BlockDevice, type DataDiskBackend, type DistroDisk, type BootProgress, type DiskSpec, type DiskState, type DownloadProgress, type Kernel, type KernelHandle, type KernelSnapshot, type SnapshotHoldDecision,
+	type CameraColour, type GlStats, type VirglTotals,
 } from "./sdk.ts";
 
 /** The virtio-gpu device's 3D counters (vm.gl.stats.gpu). */
@@ -57,6 +66,17 @@ type GpuRendererStats = NonNullable<GlStats["gpu"]>;
 /** An error tagged with what failed (fetch, compile, memory, boot) and the boot stage it belongs to. */
 type StageError = Error & { kind?: string; stageId?: string };
 const tag = (e: unknown, kind: string, stageId: string): StageError => Object.assign(e instanceof Error ? e : new Error(String(e)), { kind, stageId });
+
+/** The camera's colour space as a load before saw it (`kw.camera-colour`, createCamera's onColorSpace), or null. */
+function cameraColour(): CameraColour | null {
+	try {
+		const c = JSON.parse(store("camera-colour") ?? "null") as CameraColour | null;
+		const str = (v: unknown) => v === null || typeof v === "string";
+		return c && str(c.primaries) && str(c.transfer) && str(c.matrix) && (c.fullRange === null || typeof c.fullRange === "boolean") ? c : null;
+	} catch {
+		return null;
+	}
+}
 
 /** How long the toast after a resume ("Resumed the session suspended …", sayResumed()) shows. */
 const RESUMED_TOAST_MS = 5000;
@@ -163,101 +183,330 @@ export function start(): void {
 	// --- data disk (persistent /data) -------------------------------------------
 	// Shown in System's Environment list ("Data disk", "Storage") and Settings'
 	// Data disk section; QuotaExceededError and other failed saves are errors.
+	// Inline it is kept in IndexedDB (attachDataDisk()); in worker mode the
+	// worker builds it from a spec, in OPFS by default (cfg.datastore, dataSpec()).
 	let data: DataAttach | null = null;
+	/** The data disk's lock, taken before anything touches the disk (claimDisk()); null: none taken (?data=0, no IndexedDB). */
+	let diskLock: DiskLock | null = null;
+	/** Another tab has the data disk and this one runs without it (claimDisk(): Start without the disk). */
+	let otherTab = false;
+	/**
+	 * One tab at a time (data-disk.md, Persistence in the browser): the lock
+	 * is taken first, before anything touches the data disk (its size, the
+	 * migration prompt, the stores, a suspended session that has it). Another
+	 * tab has it: a required question. Start without the disk: this tab runs
+	 * with no /data (the root's changes in memory). Close this tab:
+	 * window.close(), which browsers refuse for a tab the user opened; then
+	 * OtherTabCard, and nothing boots until Try again finds the lock free.
+	 * While the question or the card shows, the other tab closing
+	 * (diskLockFreed(), Web Locks only) boots this one with the disk.
+	 */
+	async function claimDisk(): Promise<void> {
+		if (!cfg.data || (typeof indexedDB === "undefined" && cfg.datastore === "idb")) return;
+		diskLock = await acquireDiskLock();
+		if (diskLock.held) return;
+		ui.hostLog(`[host] data disk: open in another tab (${diskLock.how})`);
+		unquiet();
+		ui.bootStep("Open in another tab");
+		/** The lock, once the other tab let go of it (never while `signal` is aborted: it is let go again). */
+		const taken = async (signal: AbortSignal): Promise<DiskLock> => {
+			for (;;) {
+				await diskLockFreed(signal);
+				const l = await acquireDiskLock();
+				if (signal.aborted) { l.release?.(); return new Promise<DiskLock>(() => {}); }
+				if (l.held) return l;
+			}
+		};
+		const gotIt = (l: DiskLock) => {
+			diskLock = l;
+			ui.hostLog("[host] data disk: the other tab let go of it; booting with the data disk");
+			ui.toast("The other tab has closed: this tab has the data disk now");
+		};
+		let watch = new AbortController();
+		const r = await Promise.race([
+			ui.ask({
+				title: "open in another tab",
+				msg: "The data disk (/data) is open in another tab, and only one tab at a time can use it. " +
+					"Without it, this tab keeps its changes in memory only: they are lost when the tab closes.",
+				ok: "Start without the disk", cancel: "Close this tab", required: true,
+			}, { signal: watch.signal }).then((ok) => (ok ? "without" as const : "close" as const)),
+			taken(watch.signal),
+		]);
+		watch.abort();
+		if (typeof r !== "string") return gotIt(r);
+		if (r === "without") {
+			otherTab = true;
+			ui.setDiskElsewhere();
+			ui.hostLog("[host] data disk: open in another tab; this tab runs without it (no /data, the root's changes in memory)");
+			return;
+		}
+		window.close();
+		await new Promise((r) => setTimeout(r, 500)); // a close the browser allows ends the page before this
+		ui.hostLog("[host] data disk: the browser did not close this tab (a tab the page did not open); not booting while the other tab has the disk");
+		let note = "";
+		for (;;) {
+			watch = new AbortController();
+			const retried = new Promise<"retry">((res) => ui.otherTab(note, () => res("retry")));
+			const t = await Promise.race([retried, taken(watch.signal)]);
+			watch.abort();
+			if (t !== "retry") { ui.otherTab(null); return gotIt(t); }
+			const l = await acquireDiskLock();
+			if (l.held) {
+				diskLock = l;
+				ui.otherTab(null);
+				ui.hostLog("[host] data disk: Try again found it free; booting with the data disk");
+				return;
+			}
+			note = "It is still open in the other tab.";
+		}
+	}
+	/** Worker mode on OPFS: the background removal of the fenced IndexedDB copy's blocks, while it runs. */
+	let oldRemoval: Promise<void> | null = null;
+	const storeName = (b: DataDiskBackend) => (b === "opfs" ? "OPFS" : "IndexedDB");
 	let saveErrorShown = -Infinity, storageFailed = false;
+	/** The last failed save, as Settings' status line says it (dataStatus()). */
+	let saveFailure = "";
 	function saveError(e: unknown) {
 		storageFailed = true;
 		const err = e as Error | undefined;
 		const quota = err?.name === "QuotaExceededError";
+		saveFailure = quota ? "the browser's storage quota is full" : `${err?.message ?? e}`;
+		dataStatus();
 		ui.check("storage", "Storage", "fail", quota ? "quota exceeded" : "save failed", `${err?.name ?? ""} ${err?.message ?? e}`);
 		if (performance.now() - saveErrorShown < 30000) return; // once per burst of failed flushes
 		saveErrorShown = performance.now();
 		KW.report("storage", quota
 			? "The browser's storage quota is full: disk changes are NOT being saved (the guest sees I/O errors). Free space, or export the data disk and reset it."
-			: `Saving disk changes to IndexedDB failed: ${err?.message ?? e}`, err?.stack ?? "", false);
+			: `Saving disk changes to ${storeName(data?.backend ?? cfg.datastore)} failed: ${err?.message ?? e}`, err?.stack ?? "", false);
 	}
 	const dataLog = (m: string) => { console.log(m); ui.hostLog(m); };
 	async function showStorage({ ask = false } = {}) {
 		const st = await storageState({ ask });
 		if (storageFailed) return; // keep the failure visible
 		const usage = st.usage !== undefined ? `${fmtSize(st.usage)} used${st.quota ? ` of ${fmtSize(st.quota)}` : ""}` : "usage unknown";
+		const kept = data?.backend === "opfs" ? "; the data disk is in OPFS" + (oldRemoval ? ", its old IndexedDB copy being removed" : "") : "";
 		ui.check("storage", "Storage", st.persisted ? "pass" : "info", `${st.persisted === undefined ? "persistence unknown" : st.persisted ? "persistent" : "best effort"}, ${usage}`,
-			st.persisted ? "not evicted under storage pressure" : st.persisted === false ? "the browser may evict the saved disks under storage pressure (it did not grant navigator.storage.persist())" : "");
+			(st.persisted ? "not evicted under storage pressure" : st.persisted === false ? "the browser may evict the saved disks under storage pressure (it did not grant navigator.storage.persist())" : "") + kept);
 	}
 	/** Worker mode: the worker's latest snapshot of the data disk (spec 0), if it was built. */
 	const workerData = (): DiskState | undefined => (vm instanceof WorkerKernel ? vm.disks.find((d) => d.index === 0 && d.kind === "data") : undefined);
+	/** Where a disk is kept, as the status line says it: "IndexedDB kwdisk:kwdata-v1" or "OPFS kwdisk/kwdata-v1". */
+	const whereKept = (backend: string | undefined, store: string | undefined) => (backend === "opfs" ? `OPFS ${store?.replace(":", "/") ?? ""}` : `IndexedDB ${store ?? ""}`);
+	/**
+	 * Settings' status line of the data disk: where it is kept (the store, the
+	 * size and what it holds in its details, the title), why it is not saved, or
+	 * that saving failed; the numbers are the quota line's (StorageQuota.tsx).
+	 */
 	function dataStatus() {
 		const d = data?.disk;
 		const w = d ? undefined : workerData();
+		const show = (persistent: boolean, backend: string | undefined, detail: string, notice: string | undefined) => {
+			if (persistent && saveFailure) ui.dataStatus(`Saving to ${storeName(backend === "opfs" ? "opfs" : "idb")} failed: ${saveFailure}; disk changes are not saved.`, { detail, tone: "err" });
+			else if (persistent) ui.dataStatus(`Saved in this browser (${storeName(backend === "opfs" ? "opfs" : "idb")})`, { detail });
+			else ui.dataStatus(`In memory only: ${notice ?? "not saved"}.`, { tone: "warn" });
+		};
 		if (w) {
-			const blocks = w.overlayBlocks ?? 0;
-			ui.diskUsage(blocks * 4096, w.size, w.persistent);
-			ui.dataStatus(w.persistent
-				? `Saved in this browser (IndexedDB ${w.store}, written by the kernel worker): ${fmtSize(w.size)} disk, ${blocks} blocks (${fmtSize(blocks * 4096)}) stored.`
-				: `In memory only: ${data?.notice ?? w.notice ?? "not saved"}.`);
+			const opfs = w.backend === "opfs";
+			const blocks = w.overlayBlocks ?? 0, used = opfs ? w.storedBytes ?? 0 : blocks * 4096;
+			ui.diskUsage(used, w.size, w.persistent);
+			show(w.persistent, w.backend, `${whereKept(w.backend, w.store)}, written by the kernel worker: ${fmtSize(w.size)} disk, ` +
+				(opfs ? `${w.extents ?? 0} extent files holding ${fmtSize(used)}` : `${blocks} blocks (${fmtSize(used)}) stored`), data?.notice ?? w.notice);
 			return;
 		}
 		if (!d) return;
 		const blocks = d.overlayBlocks;
 		ui.diskUsage(blocks * 4096, d.size, d.persistent);
-		ui.dataStatus(d.persistent
-			? `Saved in this browser (IndexedDB ${d.store?.name}): ${fmtSize(d.size)} disk, ${blocks} blocks (${fmtSize(blocks * 4096)}) stored.`
-			: `In memory only: ${data?.notice ?? d.notice ?? "not saved"}.`);
+		show(d.persistent, "idb", `IndexedDB ${d.store?.name}: ${fmtSize(d.size)} disk, ${blocks} blocks (${fmtSize(blocks * 4096)}) stored`, data?.notice ?? d.notice);
+	}
+	/**
+	 * Remove the blocks of the fenced IndexedDB copy in the background (a page
+	 * worker, data-worker.ts, the SDK's clearMovedDataDisk(): one transaction
+	 * per 1024 blocks, so a reload keeps what was done and the next load goes
+	 * on; the meta stays, a tombstone an IndexedDB page refuses). It touches no
+	 * OPFS file and the boot does not wait for it; a failure is logged and the
+	 * next load tries again.
+	 */
+	function removeOldCopy(blocks: number, again: boolean) {
+		if (oldRemoval) return;
+		const t0 = performance.now();
+		let said = t0;
+		dataLog(`[host] data disk: ${again ? "going on removing" : "removing"} the old IndexedDB copy (${blocks} blocks) in the background; its meta stays, fenced`);
+		oldRemoval = runDataJob<number>({ op: "clear-moved" }, {
+			log: dataLog,
+			onProgress: (n) => {
+				if (performance.now() - said < 5000) return;
+				said = performance.now();
+				dataLog(`[host] data disk: removed ${n} of the old IndexedDB copy's blocks so far`);
+			},
+		}).then(
+			(n) => dataLog(`[host] data disk: removed the old IndexedDB copy's blocks (${n} now, in ${fmtS(performance.now() - t0)}); its fenced meta stays`),
+			(e: Error) => dataLog(`[host] data disk: removing the old IndexedDB copy failed (the next load tries again): ${e?.name}: ${e?.message ?? e}`),
+		).finally(() => {
+			oldRemoval = null;
+			void showStorage();
+		});
 	}
 	async function openData(module: WebAssembly.Module, size: number | undefined): Promise<BlockDevice[]> {
 		// Opening IndexedDB, the tab lock, and loading the stored blocks (or seeding from the template).
 		const t0 = performance.now();
+		if (cfg.datastoreWhy) dataLog(`[host] data disk: IndexedDB, not OPFS: ${cfg.datastoreWhy}`);
+		let attached: DataAttach;
 		try {
-			data = await attachDataDisk({ enabled: cfg.data, bundled: bundledBoot(module).datadisk, size, log: dataLog, onError: saveError });
+			attached = await attachDataDisk({ enabled: cfg.data, bundled: bundledBoot(module).datadisk, size, lock: diskLock, log: dataLog, onError: saveError });
 		} catch (e) {
-			data = { disk: null, lock: null, reason: `failed: ${(e as Error).message}` };
+			attached = { disk: null, lock: null, backend: "idb", reason: `failed: ${(e as Error).message}` };
 			console.error(e);
 		}
+		data = attached;
 		const ms = performance.now() - t0;
-		KW.dataDisk = data.disk;
-		const d = data.disk;
+		KW.dataDisk = attached.disk;
+		const d = attached.disk;
 		showData(d ? { size: d.size, seeded: d.seeded, storedBlocks: d.stored.size } : null, ms);
 		return d ? [d] : [];
 	}
 	/** The data disk's rows, boot line and status, inline or (from the worker's snapshot) in worker mode. */
-	function showData(d: { size: number; seeded?: boolean; storedBlocks?: number } | null, ms: number) {
+	function showData(d: { size: number; seeded?: boolean; storedBlocks?: number; storedBytes?: number; extents?: number } | null, ms: number) {
 		if (!data) return;
 		if (!d) {
-			ui.check("data", "Data disk", "info", "none", data.reason);
-			ui.dataStatus(`No data disk: ${data.reason}.`);
-			ui.hostLog(`[host] data disk: none (${data.reason}, ${fmtS(ms)})`);
+			const elsewhere = otherTab ? "; this tab runs without /data, its root changes in memory (lost when the tab closes)" : "";
+			ui.check("data", "Data disk", "info", "none", `${data.reason}${elsewhere}`);
+			ui.dataStatus(`No data disk: ${data.reason}.`, cfg.data ? { tone: "warn", ...(elsewhere ? { detail: `The data disk is open in another tab${elsewhere}` } : {}) } : {});
+			dataLog(`[host] data disk: none (${data.reason}, ${fmtS(ms)})`);
 			if (cfg.data && !/no IndexedDB/.test(data.reason ?? "")) warn(`No data disk: ${data.reason}`, ms);
 			return;
 		}
 		const dev = distro ? "/dev/wdb" : "/dev/wda"; // the distro image is wda
+		const opfs = data.backend === "opfs";
 		if (data.notice) {
 			ui.check("data", "Data disk", "warn", `${dev}, not saved`, data.notice);
 			warn(`Data disk ${dev}: ${data.notice}`, ms);
 			ui.toast(`Data disk not saved: ${data.notice}`);
-			ui.hostLog(`[host] data disk: ${data.notice}`);
+			dataLog(`[host] data disk: ${data.notice}`);
 		} else {
-			const stored = d.storedBlocks ?? 0;
-			ui.check("data", "Data disk", "pass", `${dev} (${fmtSize(d.size)}), saved in this browser`,
-				`${d.seeded ? `created from the template (${data.from})` : `${stored} blocks stored`}; lock: ${data.lock?.how}; opened in ${fmtS(ms)}` +
+			const stored = opfs ? `${fmtSize(d.storedBytes ?? 0)} in ${d.extents ?? 0} extent files` : `${d.storedBlocks ?? 0} blocks stored`;
+			ui.check("data", "Data disk", "pass", `${dev} (${fmtSize(d.size)}), saved in this browser (${storeName(data.backend)})`,
+				`${d.seeded ? `created from the template (${data.from})` : stored}; lock: ${data.lock?.how}; opened in ${fmtS(ms)}` +
 				(cfg.worker ? "; the kernel worker writes it" : ""));
-			ok(`Attached the data disk ${dev} (${d.seeded ? "new" : `${fmtSize(stored * 4096)} stored`})`, ms);
+			ok(`Attached the data disk ${dev} (${d.seeded ? "new" : opfs ? `${fmtSize(d.storedBytes ?? 0)} in OPFS` : `${fmtSize((d.storedBlocks ?? 0) * 4096)} stored`})`, ms);
 			void showStorage({ ask: true });
 		}
 		dataStatus();
 		setInterval(dataStatus, 5000); // the stored block count grows as the guest writes
 	}
 	/**
-	 * Worker mode: the data disk as a spec. The lock is taken here, on the
-	 * page (the worker then is the only writer of the store; a tab without
-	 * the lock gets a snapshot); the worker opens IndexedDB and builds it.
+	 * Copy the IndexedDB disk to OPFS in a worker of its own (data-worker.ts,
+	 * the SDK's migrateDataDisk(): batches, the IndexedDB copy fenced once the
+	 * blocks are copied), with its progress on the boot line; once the OPFS
+	 * disk's complete header is durable (the job resolved), the IndexedDB
+	 * blocks go in the background. Returns why not, or null.
+	 */
+	async function migrateNow(): Promise<string | null> {
+		const t0 = performance.now();
+		let shown = 0;
+		try {
+			const r = await runDataJob<{ blocks: number; bytes: number; kept: boolean }>({ op: "migrate" }, {
+				log: dataLog,
+				onProgress: (done, total) => {
+					const pct = total ? Math.floor((100 * done) / total) : 100;
+					setLive(" .... ", "Copying the data disk to OPFS", `${pct}%, ${fmtSize(done * 4096)} of ${fmtSize(total * 4096)}`);
+					if (performance.now() - shown > 1500) {
+						shown = performance.now();
+						ui.toast(`Copying the data disk to OPFS: ${pct}%`);
+					}
+				},
+			});
+			setLive(null);
+			ok(`Copied the data disk to OPFS (${r.blocks} blocks, ${fmtSize(r.bytes)})`, performance.now() - t0);
+			ui.toast("The data disk is in OPFS now; its IndexedDB copy is being removed");
+			removeOldCopy(r.blocks, false);
+			return null;
+		} catch (e) {
+			setLive(null);
+			const err = e as Error;
+			ui.hostLog(`[host] data disk: the copy to OPFS failed: ${err.name}: ${err.message}`);
+			return err.name === "DataDiskSpaceError" ? `the copy to OPFS does not fit: ${err.message}` : `the copy to OPFS failed (${err.name}: ${err.message})`;
+		}
+	}
+	/**
+	 * Data disk migration, one way: worker mode on OPFS, under the lock,
+	 * before the boot. A saved IndexedDB disk that is not fenced, with no
+	 * complete OPFS disk, asks once (a required question: only its buttons
+	 * answer). Migrate copies it to OPFS (its uid and generation kept, so a
+	 * suspended session resumes on the copy), Start fresh fences it and the
+	 * worker makes a new disk from the template; either way its blocks are
+	 * then removed in the background (removeOldCopy()), the fenced meta kept.
+	 * The fence is the recorded choice. A fenced copy with blocks left (a
+	 * removal a reload cut off) is removed on: set aside for a new disk, or
+	 * once its copy finished (the complete OPFS disk has its uid); never one
+	 * whose copy did not. Returns why this load stays on IndexedDB (the copy
+	 * did not fit or failed: the IndexedDB disk stays unfenced), else null.
+	 */
+	async function migrationCheck(): Promise<string | null> {
+		let st: Awaited<ReturnType<typeof dataStores>>;
+		try {
+			st = await dataStores();
+		} catch (e) {
+			ui.hostLog(`[host] data disk: cannot read what IndexedDB and OPFS hold: ${(e as Error)?.message ?? e}`);
+			return null;
+		}
+		const { idb, opfs } = st;
+		if (idb.exists && idb.fenced) {
+			const left = idb.blocks ?? 0;
+			const copied = idb.fencedFor === "migrated" || (opfs.complete && opfs.uid !== undefined && opfs.uid === idb.uid);
+			if (left > 0 && (idb.fencedFor === "fresh" || copied)) removeOldCopy(left, true);
+			else if (left > 0) ui.hostLog(`[host] data disk: the old IndexedDB copy (${left} blocks) is fenced but its copy to OPFS did not finish: it is kept`);
+			return null;
+		}
+		if (!idb.exists || !idb.complete || idb.size === undefined || opfs.complete) return null;
+		unquiet();
+		const move = await ui.ask({
+			title: "data disk",
+			msg: `Your data disk (/data, ${fmtSize((idb.blocks ?? 0) * 4096)} saved) is in IndexedDB. The page now keeps it in OPFS, the browser's file storage for sites, which is several times faster. ` +
+				"Migrate copies it to OPFS and then removes the IndexedDB copy. Start fresh makes a new, empty disk and deletes the old one. Neither can be undone.",
+			ok: "Migrate", cancel: "Start fresh", required: true,
+		});
+		if (!move) {
+			try {
+				await fenceDataDisk({ log: dataLog });
+			} catch (e) {
+				// Not fenced: nothing is removed, and the next load asks again.
+				ui.hostLog(`[host] data disk: could not set the IndexedDB disk aside: ${(e as Error)?.message ?? e}`);
+				return null;
+			}
+			ui.hostLog("[host] data disk: starting fresh in OPFS; the IndexedDB disk is fenced and its blocks are removed in the background");
+			removeOldCopy(idb.blocks ?? 0, false);
+			return null;
+		}
+		return migrateNow();
+	}
+	/**
+	 * Worker mode: the data disk as a spec, under the lock claimDisk() took on
+	 * the page (the worker then is the only writer of the store); a tab
+	 * without it has no data disk (the guest's root changes stay in memory);
+	 * the worker opens the store and builds it.
 	 */
 	async function dataSpec(size: number | undefined): Promise<DiskSpec[]> {
-		if (!cfg.data) data = { disk: null, lock: null, reason: "off (?data=0)" };
-		else if (typeof indexedDB === "undefined") data = { disk: null, lock: null, reason: "no IndexedDB in this browser" };
+		let backend: DataDiskBackend = cfg.datastore;
+		if (cfg.datastoreWhy) ui.hostLog(`[host] data disk: IndexedDB, not OPFS: ${cfg.datastoreWhy}`);
+		if (!cfg.data) data = { disk: null, lock: null, backend, reason: "off (?data=0)" };
+		else if (backend === "idb" && typeof indexedDB === "undefined") data = { disk: null, lock: null, backend, reason: "no IndexedDB in this browser" };
+		else if (otherTab) data = { disk: null, lock: diskLock, backend, reason: OTHER_TAB };
 		else {
-			const lock = await acquireDiskLock();
-			data = { disk: null, lock, from: "bundled in the kernel" };
-			return [{ kind: "data", template: "bundled", mode: lock.held ? "persistent" : "snapshot", size, optional: true }];
+			const lock = diskLock ?? await acquireDiskLock();
+			let why: string | null = null;
+			if (backend === "opfs" && !(await opfsAvailable())) why = "the browser refused OPFS (navigator.storage.getDirectory(), e.g. in a private window)";
+			else if (backend === "opfs") why = await migrationCheck();
+			if (why) {
+				backend = "idb";
+				warn(`Data disk: IndexedDB this load, not OPFS: ${why}`);
+				ui.toast(`The data disk stays in IndexedDB this load: ${why}`);
+			}
+			if (backend === "idb" && typeof indexedDB === "undefined") {
+				data = { disk: null, lock, backend, reason: "no IndexedDB in this browser" };
+			} else {
+				data = { disk: null, lock, backend, from: "bundled in the kernel", spec: true };
+				return [{ kind: "data", template: "bundled", mode: "persistent", backend, size, optional: true }];
+			}
 		}
 		KW.dataDisk = null;
 		showData(null, 0);
@@ -265,8 +514,8 @@ export function start(): void {
 	}
 	/** Worker mode, once booted: what the worker built (or why not), shown like an inline attach. */
 	function workerDataAttached(w: WorkerKernel, ms: number) {
-		if (!data?.lock) return; // no spec was sent
-		KW.dataDisk = null; // the CowDisk is in the worker: KW.vm.disks has its state
+		if (!data?.spec || !data.lock) return; // no spec was sent
+		KW.dataDisk = null; // the disk is in the worker: KW.vm.disks has its state
 		const st = workerData();
 		const skipped = w.skippedDisks.find((d) => d.index === 0);
 		if (!st) {
@@ -274,9 +523,8 @@ export function start(): void {
 			showData(null, ms);
 			return;
 		}
-		if (!data.lock.held) data.notice = `open in another tab: this tab's /data is ${st.notice ?? "in memory"} (changes are not saved)`;
-		else if (!st.persistent) data.notice = st.notice ?? "not saved";
-		showData({ size: st.size, seeded: st.seeded, storedBlocks: st.storedBlocks }, ms);
+		if (!st.persistent) data.notice = st.notice ?? "not saved";
+		showData({ size: st.size, seeded: st.seeded, storedBlocks: st.storedBlocks, storedBytes: st.storedBytes, extents: st.extents }, ms);
 	}
 	/** Sync the guest's file systems to the persistent disks (the SDK's sync()). */
 	KW.sync = (opts) => (vm && !ended() ? vm.sync(opts) : Promise.resolve(true));
@@ -303,7 +551,7 @@ export function start(): void {
 		const d = data?.disk;
 		const w = d ? undefined : workerData();
 		if (w && vm instanceof WorkerKernel) {
-			// Worker mode: the worker reads the disk (memory and store) and hands over the parts.
+			// Worker mode: the worker reads the disk (memory and store, or the OPFS files) and hands over the parts.
 			if (w.persistent && !(await KW.sync!())) ui.hostLog("[host] data disk: the guest did not confirm a sync; exporting what was flushed");
 			const { parts, blocks } = await vm.exportDisk(0);
 			const r = await downloadKwsparse(parts, blocks);
@@ -320,7 +568,7 @@ export function start(): void {
 		if (data?.lock && !data.lock.held) throw new Error("the data disk is open in another tab; close it first");
 		if (!data?.lock && !(await acquireDiskLock()).held) throw new Error("the data disk is open in another tab; close it first");
 		if (cfg.worker) {
-			// The kernel worker writes the store: it must stop (and close it) before this page touches it.
+			// The kernel worker writes the store (or holds the OPFS files): it must stop (and close it) before this page touches it.
 			if (!vm && kernelStarting) throw new Error("the kernel worker is still starting (it may be opening the data disk); try again once it runs");
 			if (vm instanceof WorkerKernel && !ended() && workerData()?.store) await vm.detachDisk(0);
 			return;
@@ -333,20 +581,26 @@ export function start(): void {
 		u.searchParams.delete("reset");
 		location.replace(u);
 	}
+	/** Where import and reset act: the store this load keeps the data disk in. */
+	const dataBackend = (): DataDiskBackend => data?.backend ?? cfg.datastore;
 	/** Replace the saved data disk with a .kwsparse[.gz] file (File, Blob or bytes), then reload. */
 	KW.importData = async (file) => {
 		const bytes = file instanceof Uint8Array ? file : new Uint8Array(await file.arrayBuffer());
 		await takeOverData();
-		const r = await importDataDisk(bytes, { log: dataLog }); // any size: the next boot grows it to ?datasize=, if larger
-		ui.hostLog(`[host] data disk: imported ${r.blocks} blocks; reloading`);
+		// Any size: the next boot grows it to ?datasize=, if larger. OPFS: in a worker of its own (synchronous handles).
+		const r = dataBackend() === "opfs"
+			? await runDataJob<{ size: number; blocks: number }>({ op: "import", bytes }, { log: dataLog })
+			: await importDataDisk(bytes, { log: dataLog });
+		ui.hostLog(`[host] data disk: imported ${r.blocks} blocks into ${storeName(dataBackend())}; reloading`);
 		reloadPage();
 		return r;
 	};
 	/** Forget the saved data disk (the next boot starts from the template), then reload. */
 	KW.resetData = async () => {
 		await takeOverData();
-		await resetDataDisk();
-		ui.hostLog("[host] data disk: reset; reloading");
+		if (dataBackend() === "opfs") await resetOpfsDataDisk();
+		else await resetDataDisk();
+		ui.hostLog(`[host] data disk: reset (${storeName(dataBackend())}); reloading`);
 		reloadPage();
 	};
 
@@ -673,7 +927,10 @@ export function start(): void {
 	 */
 	let shm = cfg.shm;
 	let shmOwn: boolean | null = null;
-	const sessionDevices = (): SessionDevices => ({ display: cfg.display, sound: cfg.sound, net: cfg.net, data: cfg.data, gl: cfg.gl, gpu: cfg.gpu, shm });
+	/** The camera (kwcam): on unless ?cam=0, and for a resume the session's, as kwshm. */
+	let cam = cfg.cam;
+	let camOwn: boolean | null = null;
+	const sessionDevices = (): SessionDevices => ({ display: cfg.display, sound: cfg.sound, mic: cfg.mic, cam, net: cfg.net, data: cfg.data, gl: cfg.gl, gpu: cfg.gpu, shm });
 	/**
 	 * The devices a suspended session is matched against: this load's, except
 	 * that guest GL and its virtio-gpu device follow the session's (it resumes
@@ -681,10 +938,12 @@ export function start(): void {
 	 * ?gpu=, or the session had GL and this load cannot (no WebGL2, no
 	 * renderer, another distro: the distro is matched anyway). So a session
 	 * saved before GL was on by default (no gl, no gpu) still resumes, as it
-	 * was; a fresh boot uses the options. kwshm always follows the session's.
+	 * was; a fresh boot uses the options. kwshm and the camera always follow
+	 * the session's (a session saved before the camera resumes without one;
+	 * nothing asks for the user's camera until a program streams anyway).
 	 */
 	const sessionDevicesFor = (m: SessionMeta): SessionDevices => {
-		const d = { ...sessionDevices(), shm: !!m.devices.shm };
+		const d = { ...sessionDevices(), shm: !!m.devices.shm, cam: !!m.devices.cam };
 		if (cfg.glFromUrl) return d;
 		const gl = !!m.devices.gl, gpu = !!m.devices.gpu;
 		if (gl && (cfg.glBlocked || !GL_DISTROS.includes(cfg.guest))) return d;
@@ -700,6 +959,11 @@ export function start(): void {
 			shm = !!d.shm;
 			ui.hostLog(`[host] suspended session: resumed ${shm ? "with" : "without"} kwshm (the Wayland desktop), as it was saved; a fresh boot ${cfg.shm ? "has" : "has not"} it`);
 		}
+		if (!!d.cam !== cam) {
+			camOwn = cam;
+			cam = !!d.cam;
+			ui.hostLog(`[host] suspended session: resumed ${cam ? "with" : "without"} the camera, as it was saved; a fresh boot ${cfg.cam ? "has" : "has not"} it`);
+		}
 		if (!!d.gl === cfg.gl && !!d.gpu === cfg.gpu) return;
 		glOwn = { gl: cfg.gl, gpu: cfg.gpu, why: cfg.glWhy };
 		cfg.gl = !!d.gl;
@@ -712,6 +976,10 @@ export function start(): void {
 		if (shmOwn !== null) {
 			shm = shmOwn;
 			shmOwn = null;
+		}
+		if (camOwn !== null) {
+			cam = camOwn;
+			camOwn = null;
 		}
 		if (!glOwn) return;
 		cfg.gl = glOwn.gl;
@@ -741,14 +1009,15 @@ export function start(): void {
 		const label = `saved ${agoSince(meta.saved)}, ${fmtMiB(meta.bytes)}`;
 		// Inline: the disks as the snapshot lists them, the distro image first.
 		const inlineDisks = !cfg.worker ? [...(distroDisk ? [distroDisk] : []), ...disks as BlockDevice[]] : null;
+		// Its data disk open in another tab: not resumed here, and kept (it is that tab's to resume).
+		const elsewhere = otherTab && meta.devices.data ? "the data disk is open in another tab" : null;
 		// A data disk that changed since can never resume it: forget it then.
-		const stale = inlineDisks ? snapshotDiskMismatch(meta.disks, inlineDisks)
-			: cfg.data && meta.devices.data && data?.lock && !data.lock.held ? "the data disk is open in another tab" : null;
-		const why = sessionMismatch(meta, kernelUrl, sessionDevicesFor(meta), distroRef) ?? stale;
+		const stale = !elsewhere && inlineDisks ? snapshotDiskMismatch(meta.disks, inlineDisks) : null;
+		const why = sessionMismatch(meta, kernelUrl, sessionDevicesFor(meta), distroRef) ?? elsewhere ?? stale;
 		if (why) {
 			ui.check("session", "Suspended session", "info", `${label}; not resumed`, why);
 			ui.hostLog(`[host] suspended session (${label}) not offered: ${why}`);
-			if (stale && !/another tab/.test(stale)) await clearSession().catch(() => {});
+			if (stale) await clearSession().catch(() => {});
 			return null;
 		}
 		const choice = resumeChoice(resumeRequest, meta.devices.data);
@@ -846,6 +1115,8 @@ export function start(): void {
 		if (!vm || ended() || !running) throw new Error("the system is not running");
 		if (suspending) throw new Error("a suspend is in progress");
 		if (typeof indexedDB === "undefined") throw new Error("this browser has no IndexedDB to keep the session in");
+		// Its session would replace the one the tab with the disk may keep, and would claim a disk it never had.
+		if (otherTab) throw new Error("this tab runs without the data disk, which another tab has: it cannot be suspended");
 		// The SMP kernel on one CPU (the worker could not start their threads): no load would boot that again.
 		if (smp && vm.stats().cpus !== cfg.cpus) throw new Error(`the SMP kernel runs on ${vm.stats().cpus} of ${cfg.cpus} CPUs here (their threads did not start); set CPUs to 1 under Options to suspend`);
 		const t0 = performance.now();
@@ -983,6 +1254,7 @@ export function start(): void {
 		async suspend() {
 			// What KW.suspend() refuses for good (it says why when used by hand).
 			if (typeof indexedDB === "undefined") throw new AutoSuspendSkip("this browser has no IndexedDB to keep the session in");
+			if (otherTab) throw new AutoSuspendSkip("this tab runs without the data disk, which another tab has");
 			if (smp && vm && vm.stats().cpus !== cfg.cpus) throw new AutoSuspendSkip(`the SMP kernel runs on ${vm.stats().cpus} of ${cfg.cpus} CPUs here`);
 			// Both at once: a hidden page may have only seconds to run.
 			const [kept, est] = await Promise.all([sessionInfo().catch(() => null), navigator.storage?.estimate?.().catch(() => undefined)]);
@@ -1187,7 +1459,7 @@ export function start(): void {
 		if (!meta || n === cfg.cpus) return false;
 		const label = `saved ${agoSince(meta.saved)}, ${fmtMiB(meta.bytes)}, ${cpusText(n)}`;
 		const why = sessionMismatch(meta, kernelFor(n), sessionDevicesFor(meta), distroRef) ??
-			(cfg.data && meta.devices.data && data?.lock && !data.lock.held ? "the data disk is open in another tab" : null);
+			(otherTab && meta.devices.data ? "the data disk is open in another tab" : null);
 		if (why) {
 			ui.check("session", "Suspended session", "info", `${label}; not resumed`, why);
 			ui.hostLog(`[host] suspended session (${label}) not offered: ${why}`);
@@ -1478,6 +1750,7 @@ export function start(): void {
 
 	// --- boot --------------------------------------------------------------------
 	async function boot() {
+		await claimDisk(); // the data disk open in another tab: asked first (and maybe waits here)
 		ui.setState("loading", "Downloading");
 		setLive(" .... ", "Downloading");
 		const t0 = performance.now();
@@ -1494,6 +1767,9 @@ export function start(): void {
 		};
 		// Several CPUs: the SMP kernel, once a suspended session was offered (below).
 		let loading = smp ? null : load(kernelUrl);
+		// Tailscale: its module loads while the kernel downloads (null: off, blocked, or it did not load).
+		if (cfg.tailscaleWhy) ui.hostLog(`[host] tailscale: off this boot: ${cfg.tailscaleWhy}`);
+		const tailscaleLoading = tailscaleSpec(cfg, (m) => { console.log(m); ui.hostLog(m); });
 		// The image to boot (worker mode: the worker opens it from its URL).
 		if (cfg.distroWhy) {
 			warn(cfg.distroWhy);
@@ -1515,7 +1791,7 @@ export function start(): void {
 			const settle = setTimeout(unquiet, 2000);
 			session.then((m) => {
 				clearTimeout(settle);
-				if (quietResume && m && sessionCpus(m) === cfg.cpus && !sessionMismatch(m, kernelUrl, sessionDevicesFor(m), distroRef))
+				if (quietResume && m && sessionCpus(m) === cfg.cpus && !sessionMismatch(m, kernelUrl, sessionDevicesFor(m), distroRef) && !(otherTab && m.devices.data))
 					ui.bootResume(true);
 				else unquiet();
 			}, () => { clearTimeout(settle); unquiet(); });
@@ -1523,12 +1799,19 @@ export function start(): void {
 		let dataDisks: BlockDevice[] | DiskSpec[] = [];
 		// The data disk's size (?datasize=): a saved disk grows to it only when no suspended session
 		// that has the data disk is waiting, as its kernel knows the disk at the old size (Reboot drops it).
-		// Clamped to the browser's quota for the page: a larger disk would fail its writes once the quota is used up.
+		// Clamped to what the disk can fill (dataSizeCap(), as Settings' Disk size): the browser's quota for the
+		// page less the site's other data; a larger disk would fail its writes once the quota is used up. The
+		// saved disk's own bytes (part of the usage) are looked up only when the clamp would apply without them.
 		const dataSize = async () => {
-			if ((await session.catch(() => null))?.devices?.data) return undefined;
-			const quota = await navigator.storage?.estimate?.().then((e) => e.quota, () => undefined);
-			const gib = Math.min(cfg.dataSizeGiB, dataSizeCap(quota));
-			if (gib < cfg.dataSizeGiB) ui.hostLog(`[host] data disk: ${gib} GiB, not ${cfg.dataSizeGiB}: this browser lets the page keep ${fmtSize(quota!)}`);
+			if (otherTab || (await session.catch(() => null))?.devices?.data) return undefined;
+			const est = await navigator.storage?.estimate?.().catch(() => undefined);
+			let cap = dataSizeCap(est);
+			if (cfg.dataSizeGiB > cap && cfg.data) {
+				const saved = await dataDiskInfo({ backend: cfg.datastore, bytes: true }).catch(() => null);
+				cap = dataSizeCap(est, saved?.bytes ?? 0, saved?.size ? Math.floor(saved.size / 1073741824) : 0);
+			}
+			const gib = Math.min(cfg.dataSizeGiB, cap);
+			if (gib < cfg.dataSizeGiB) ui.hostLog(`[host] data disk: ${gib} GiB, not ${cfg.dataSizeGiB}: this browser's quota for the page (${fmtSize(est!.quota!)}) less its other data leaves room for ${cap} GiB`);
 			return gib * 1073741824;
 		};
 		if (cfg.worker) {
@@ -1589,6 +1872,8 @@ export function start(): void {
 		// the SDK's strict HttpBase refuses a changed one) is an I/O error in the guest: say so.
 		let distroReadFailed = false;
 		const log = (m: string) => {
+			// The Tailscale login link is the user's to open, never in a log (Copy diagnostics): whoever opens it adds the node to their tailnet.
+			if (m.startsWith("[tailscale] log in at ")) m = "[tailscale] log in: the link is in Settings, Network";
 			console.log(m);
 			ui.hostLog(m);
 			if (distro && !distroReadFailed && /^\[host\] block: wda op 0 /.test(m)) {
@@ -1644,9 +1929,25 @@ export function start(): void {
 			consoleSize: { cols: term.cols, rows: term.rows },
 			onOutput: consoleWrite, log, onProgress,
 			display: cfg.display ? display.size : false, onDisplay: display.onDisplay, onInput: display.onInput,
-			sound: cfg.sound ? createAudioOut({ log }) : false, // Web Audio (js/web/audio.ts), ?sound=0
+			// The sink and sources are media.ts's, which the Sound and media applet follows.
+			sound: cfg.sound ? soundOut(log) : false, // Web Audio (js/web/audio.ts), ?sound=0
+			soundIn: cfg.mic ? micIn(log) : false, // the microphone (js/web/audio-in.ts), asked for at the first recording; ?mic=0
+			// the camera (js/web/camera.ts), asked for when a program streams; ?cam=0. Its colour space is kept (`kw.camera-colour`)
+			// so H.264 black frames match the camera's from the first stream of a load on (the stream's VUI stays the same)
+			camera: cam ? cameraIn({ log, colorSpace: cameraColour(), onColorSpace: (c) => store("camera-colour", JSON.stringify(c)) }) : false,
 			vsock: true, // the terminals (wterms.ts: kwtty sessions)
+			onTailscale: onTailscaleEvent, // the node's state (saved), login link and status (tailscale.ts)
+			// /dev/ttyACM0..3, for Web Serial ports attached later (serial.ts); nothing until a program opens one.
+			serial: true,
+			// kwbt, for the adapter chosen in Settings (bluetooth.ts); the guest has no hci0 until one is attached.
+			bluetooth: true,
+			// A USB root hub, for WebUSB devices attached later (usb.ts); nothing until one is.
+			usb: true,
 		};
+		// The network: Wisp (net.ts), as a spec in worker mode or with the Tailscale node (which runs on
+		// this thread in both modes; the SDK bridges its packets to the worker), else a NetStack here.
+		const tailscale = cfg.net ? await tailscaleLoading : null;
+		const netSpec = () => browserNetSpec({ enabled: cfg.net, servers: cfg.wisp, routes: cfg.routes, tailscale: tailscale ?? undefined });
 		// Guest GL on this thread's WebGL2 (Debian, on by default; showGl()), read when the kernel is
 		// made: a resumed session keeps its own (adoptSessionGl()). The renderer loads on the guest's
 		// first GL use (?glload=eager: before the boot); with it virtio-gpu, the guest's /dev/dri, 3D on
@@ -1684,7 +1985,7 @@ export function start(): void {
 					shared: cfg.shared ? undefined : false, // shared memory where the page is cross-origin isolated (?shared=0: never)
 					disks: dataDisks as DiskSpec[], onDiskError: (_i, e) => saveError(e),
 					distro: distro?.url, // a spec the page makes (relative to the page); the worker opens it
-					net: browserNetSpec({ enabled: cfg.net, servers: cfg.wisp, routes: cfg.routes }), // Wisp, in the worker (net.ts)
+					net: netSpec(), // Wisp, in the worker (net.ts)
 					restore, transferRestore: true, // the snapshot is read for this boot only
 				});
 				return cfg.worker
@@ -1695,7 +1996,7 @@ export function start(): void {
 					})
 					: createKernel({
 						...common, ...glDevices(), kernel: module, disks: dataDisks as BlockDevice[], restore, distro: distroDisk ?? undefined,
-						net: browserNet({ enabled: cfg.net, servers: cfg.wisp, routes: cfg.routes, log }), // Wisp (net.ts)
+						net: tailscale ? netSpec() : browserNet({ enabled: cfg.net, servers: cfg.wisp, routes: cfg.routes, log }), // Wisp (net.ts)
 					});
 			};
 			if (resume) {
@@ -1754,8 +2055,27 @@ export function start(): void {
 		void vm.exited.then(() => { vmExited = true; wasi?.close(); });
 		g.vm = vm;
 		KW.vm = vm;
+		// The Tailscale node's status (Settings, Network) and its Environment row, from its events.
+		attachTailscale(vm, cfg);
+		if (cfg.tailscaleParam) {
+			let shown = "";
+			const row = () => {
+				const c = tailscaleCheck(ui$().get().tailscale);
+				if (c.r + c.value + c.note === shown) return;
+				shown = c.r + c.value + c.note;
+				ui.check("tailscale", "Tailscale", c.r, c.value, c.note);
+			};
+			row();
+			ui$().subscribe(row);
+		}
 		// The guest preview (preview.ts) relays /vm/<id>/<port>/ to vm.fetch().
 		attachPreview(vm);
+		// Serial devices (serial.ts): the Web Serial ports allowed before, and Connect in Settings.
+		attachSerial(vm, (l) => ui.hostLog(l));
+		// Bluetooth (bluetooth.ts): the chosen adapter as the guest's hci0, and Add device in Settings.
+		attachBluetooth(vm, (l) => ui.hostLog(l));
+		// USB devices (usb.ts): the WebUSB devices allowed before, and Connect in Settings.
+		attachUsb(vm, (l) => ui.hostLog(l));
 		// Wayland apps (wayland.ts): wland's relay connects to vsock port 1023 when the guest's first Wayland app starts.
 		const stopWayland = attachWayland(vm, (l) => ui.hostLog(l));
 		KW.wayland = waylandApi;

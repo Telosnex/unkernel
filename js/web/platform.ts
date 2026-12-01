@@ -13,18 +13,20 @@
 // default kernel's URL, the GL renderer's and the Vulkan translator's (web.ts only), so
 // `new URL(..., import.meta.url)` stays in it.
 
+import type { GlModuleSource } from "../core/gl.ts";
 import type { Platform } from "../core/instance.ts";
 import type { VkPlatform } from "../core/vk.ts";
 import { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB } from "./memory.ts";
 import { spawnWebCpu, webCpuBlocker } from "./cpu.ts";
 import { webDevices } from "./devices.ts";
+import { loadTailscale } from "../core/tailscale-load.ts";
 import { spawnWebWorker } from "./worker.ts";
 
-export function webPlatform(defaultKernel: URL, glModule?: URL, vk?: VkPlatform): Platform {
+export function webPlatform(defaultKernel: URL, gl?: GlModuleSource, vk?: VkPlatform): Platform {
 	return {
 		defaultKernel: () => defaultKernel,
-		// The `gl` option's renderer (virgl.mjs), imported only when asked for.
-		glModule: glModule && (() => glModule),
+		// The `gl` option's renderer (virgl.mjs and virgl.wasm), loaded only when asked for.
+		glModule: gl && (() => gl),
 		// The `vk` option's renderer and its translator (kwvk-naga.wasm), loaded only at the guest's first Vulkan instance.
 		vk: vk && (() => vk),
 		defaultMemoryMiB: () => autoMemoryMiB().mib,
@@ -36,5 +38,7 @@ export function webPlatform(defaultKernel: URL, glModule?: URL, vk?: VkPlatform)
 		devices: webDevices,
 		// A distro URL (relative to the page) as a read-only "http" spec: read lazily with Range requests, no IndexedDB.
 		distroSpec: (src) => ({ kind: "http", url: new URL(src, location.href).href, readOnly: true }),
+		// net.tailscale: the client is a chunk of its own, imported only then.
+		tailscale: loadTailscale,
 	};
 }

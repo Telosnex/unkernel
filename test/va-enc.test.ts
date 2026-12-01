@@ -556,7 +556,7 @@ const codedOf = (g: Guest, pic: number) => g.next((f) => f.json.ev === "coded" &
 test("VaHost: the hello offers VP9 encode, an encode context encodes pictures sent and decoded ones", async () => {
 	const fake = fakeEnc();
 	await withHost(fake, async (g, host) => {
-		const hello = await g.call({ op: "hello", version: 4 });
+		const hello = await g.call({ op: "hello", version: 5 });
 		assert.deepEqual(hello.json.encode, { "vp9.0": ["cqp", "cbr", "vbr"] });
 		assert.deepEqual(host.status.encode, ["vp9.0"]);
 		assert.equal((await g.call({ op: "ctx", id: 1, profile: "vp9.0", width: 16, height: 16 })).json.err, undefined);
@@ -603,7 +603,7 @@ test("VaHost: the hello offers VP9 encode, an encode context encodes pictures se
 test("VaHost: a decoded picture still pending is waited for; its surface decoded into again first does not take it", async () => {
 	const fake = fakeEnc();
 	await withHost(fake, async (g) => {
-		await g.call({ op: "hello", version: 4 });
+		await g.call({ op: "hello", version: 5 });
 		await g.call({ op: "ctx", id: 1, profile: "vp9.0", width: 16, height: 16 });
 		await g.call({ op: "ctx", id: 2, profile: "vp9.0", width: 64, height: 64, entry: "enc", rc: "cqp" });
 		// the encode names the picture before it is decoded (the app gave the surface to the encoder at once), then the surface is decoded into again
@@ -625,7 +625,7 @@ test("VaHost: on the GPU path a decoded picture's held frame is encoded (cloned,
 	// a renderer that draws frames: decoder outputs are held for their first consumer
 	const gpu: VaGpu = { write: () => true, video: () => null };
 	await withHost(fake, async (g, host, dec) => {
-		await g.call({ op: "hello", version: 4 });
+		await g.call({ op: "hello", version: 5 });
 		await g.call({ op: "ctx", id: 1, profile: "vp9.0", width: 16, height: 16 });
 		await g.call({ op: "ctx", id: 2, profile: "vp9.0", width: 64, height: 64, entry: "enc", rc: "cqp" });
 		const d = vp9Dec(g, 1, 7, VP9_KEY(61));

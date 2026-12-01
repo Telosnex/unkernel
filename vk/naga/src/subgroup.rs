@@ -37,7 +37,7 @@
 // non-compute entry point, a builtin used other than by OpLoad or not a
 // 32-bit unsigned integer, gl_NumSubgroups without a known local size.
 
-use std::collections::{HashMap, HashSet};
+use crate::{HashMap, HashSet};
 
 const SUBGROUP_SIZE: u32 = 36;
 const NUM_SUBGROUPS: u32 = 38;
@@ -75,12 +75,12 @@ pub fn lower_subgroup_builtins(words: Vec<u32>, size: u32) -> Vec<u32> {
 		return words;
 	}
 	// --- scan ---
-	let mut caps: HashSet<u32> = HashSet::new();
-	let mut builtin: HashMap<u32, u32> = HashMap::new();
-	let mut ints: HashMap<u32, (u32, u32)> = HashMap::new(); // type -> (width, signedness)
-	let mut ptrs: HashMap<u32, (u32, u32)> = HashMap::new(); // pointer type -> (storage class, pointee)
-	let mut vars: HashMap<u32, u32> = HashMap::new(); // global variable -> pointer type
-	let mut consts: HashMap<u32, u32> = HashMap::new();
+	let mut caps: HashSet<u32> = HashSet::default();
+	let mut builtin: HashMap<u32, u32> = HashMap::default();
+	let mut ints: HashMap<u32, (u32, u32)> = HashMap::default(); // type -> (width, signedness)
+	let mut ptrs: HashMap<u32, (u32, u32)> = HashMap::default(); // pointer type -> (storage class, pointee)
+	let mut vars: HashMap<u32, u32> = HashMap::default(); // global variable -> pointer type
+	let mut consts: HashMap<u32, u32> = HashMap::default();
 	let mut scopes: Vec<u32> = Vec::new();
 	let mut models: Vec<u32> = Vec::new();
 	let mut local_size: Vec<[u32; 3]> = Vec::new();
@@ -141,7 +141,7 @@ pub fn lower_subgroup_builtins(words: Vec<u32>, size: u32) -> Vec<u32> {
 		(sc == 1 && *ints.get(&ty)? == (32, 0)).then_some(ty)
 	};
 	// the builtin input variables to lower, with their integer type
-	let mut cands: HashMap<u32, (u32, u32)> = HashMap::new(); // var -> (builtin, int type)
+	let mut cands: HashMap<u32, (u32, u32)> = HashMap::default(); // var -> (builtin, int type)
 	for (&id, &b) in &builtin {
 		if matches!(b, SUBGROUP_SIZE | NUM_SUBGROUPS | SUBGROUP_ID | SUBGROUP_LOCAL_INVOCATION_ID) {
 			match uint_of(id) {

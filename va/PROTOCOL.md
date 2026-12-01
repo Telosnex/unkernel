@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 <!-- Copyright (C) 2026 Pooya Parsa <pooya@pi0.io> -->
-# kwva link protocol (version 4)
+# kwva link protocol (version 5)
 
 The guest's VA-API driver (`va/driver/kwva.c`, libva's `kw_drv_video.so`)
 and the host (`js/core/va.ts`, `VaHost`; encoding in `js/core/va-enc.ts`) talk over one byte stream
@@ -21,16 +21,17 @@ flight: the driver's reader thread matches replies by `r`.
 
 | op | fields | binary | reply |
 | --- | --- | --- | --- |
-| `hello` | `version` | | `version`, `vendor` (text), `profiles` (VA profiles by name, of `vp9.0`, `h264.cb`, `h264.main`, `h264.high`, `av1.0`, `hevc.main`: what `VideoDecoder.isConfigSupported` accepts and has not failed since), `maxWidth`, `maxHeight`, `export` (true: the host can fill exported surfaces, below), `encode` (`{profile: [modes]}`: the profiles `VideoEncoder.isConfigSupported` encodes and their rate control modes, of `cqp` (only where bitrateMode "quantizer" works), `cbr`, `vbr`; `{}` without a VideoEncoder); or `err` (also for another version) |
+| `hello` | `version` | | `version`, `vendor` (text), `profiles` (VA profiles by name, of `vp9.0`, `h264.cb`, `h264.main`, `h264.high`, `av1.0`, `hevc.main`: what `VideoDecoder.isConfigSupported` accepts and has not failed since), `maxWidth`, `maxHeight`, `export` (true: the host can fill exported surfaces, below), `put` (true: it takes the guest's pixels of an exported surface, below), `encode` (`{profile: [modes]}`: the profiles `VideoEncoder.isConfigSupported` encodes and their rate control modes, of `cqp` (only where bitrateMode "quantizer" works), `cbr`, `vbr`; `{}` without a VideoEncoder), `camera` (true: the host keeps the guest camera's frames for `enc`'s `src.camera`); or `err` (also for another version) |
 | `ctx` | `id`, `profile`, `width`, `height`, `entry`? (`"enc"`: an encode context), `rc`? (its rate control: `cqp`, `cbr`, `vbr`) | | `{}`, or `err` (no decoder or encoder for it) |
 | `ctx_free` | `id` | | none (its pictures still complete) |
 | `dec` | `ctx`, `surface`, `pic`, `profile`, `refs`, `bufs`, `display`? | the buffers' bytes, one after another | none (a notice later) |
-| `enc` | `ctx`, `surface`, `pic`, `profile`, `bufs`, `src` | the buffers' bytes, then the input's pixels (`src.pixels`) | none (a `coded` notice later) |
+| `enc` | `ctx`, `surface`, `pic`, `profile`, `bufs`, `src` | the buffers' bytes, then the input's pixels (`src.pixels`) | none (a `coded` notice later); with `src.camera` a request: `{}` (taken: a `coded` notice later), or `err` (not taken: nothing happened) |
 | `wait` | `pic` | | none |
 | `get` | `surface`, `pic` | | the picture (below), or `err` |
 | `surf_free` | `surfaces` (ids) | | none |
 | `export` | `surface`, `pic`, `width`, `height`, `res` (`[y, uv]`; with `format` `"BGRX"`: `[rgb]`) | | `{}` once the host fills them, or `err` |
 | `vpp` | `surface`, `pic`, `src`, `srcPic`, `matrix` (`bt601`, `bt709`), `inFull`, `outFull` | | none (a notice later) |
+| `put` | `surface`, `format` (`"NV12"`, `"BGRX"`), `width`, `height`, `pitch` (BGRX) | the surface's pixels | `{}` once written into its exported resources, or `err` |
 | `release` | | | reserved, not implemented: `err` |
 
 - Ids are the driver's VA ids (kind in the top 4 bits, never reused while
@@ -62,9 +63,33 @@ flight: the driver's reader thread matches replies by `r`.
   (its `coded` notice said `kept`); `{"pic": id}` the decoded picture the
   surface holds, which the guest never read back (decode to encode:
   nothing crosses; waited for if pending; a failed one's stand-in);
-  `{}` a surface never written (black). The host keeps the last pixels
+  `{}` a surface never written (black); `{"camera": {"id", "width",
+  "height", "seq"}}` the guest camera's frame that the input, a camera
+  buffer the app imported (below), holds: the host encodes its own copy of
+  it, nothing crosses. The host keeps the last pixels
   sent for each surface until `surf_free` (256 MiB a stream at most;
   beyond, the notice does not say `kept`).
+- `src.camera` (driver to host only where the hello said `camera`): the
+  input surface is a dma-buf the app imported (vaCreateSurfaces, DRM PRIME
+  2) that is a buffer of the guest's camera (kwcam), held by the app
+  (dequeued) and mapped writable nowhere; `id` is the host's id of the
+  frame in it (32 hex digits, 128 random bits the kernel keeps with the
+  buffer: uapi/linux/kwcam.h, KWCAM_IOC_FRAME; `seq` its sequence number,
+  for logs), `width` and `height` the surface's (NV12 of exactly that
+  size, the camera's layout). The `enc` is then a request: the reply `{}`
+  says the host took the frame (its copy of the pixels it wrote into that
+  buffer, or the camera's VideoFrame of exactly those pixels; tagged as
+  guest pixels are, so a stream is the same whichever way a picture came),
+  `err` that it has no such frame (`not kept yet`: the first asked for in a
+  stream, from which on the host keeps them; `gone`: one of the 16 newest
+  frames no more, or of an earlier stream or machine; `size`; `a bad id`;
+  `not kept here`) and nothing happened: the driver sends the same `enc`
+  (the same `pic`) with the pixels read from the dma-buf. `src.pixels` of a
+  camera buffer carries `why` the frame was not named (`host`: refused as
+  above; `off`: `KWVA_CAMERA=0`, or the host keeps no frames; `not
+  dequeued`, `writable`, `no id` (a black frame), `layout`, `query`), which
+  the host counts; its `gen` is 0, so the host keeps no copy (a dma-buf
+  changes without the driver knowing).
 - `ctx_free`: pictures of the context already sent still complete, as on a
   hardware decoder (ffmpeg destroys its context at a size change while
   frames it decoded ahead are still to be read): the host flushes the
@@ -114,6 +139,17 @@ flight: the driver's reader thread matches replies by `r`.
   its exported resource read back where it was written there (what
   importers see), else its input converted (a picture of another size top
   left in the surface, the rest black).
+- `put` (where the hello said `put`): pixels the guest wrote into an
+  exported surface (vaPutImage, or a derived image unmapped after a write
+  map: ffmpeg's and mpv's hwupload, which `--vo=dmabuf-wayland` uses for
+  software-decoded video), the driver's whole store of the surface in
+  `get`'s layout (NV12) or BGRX rows of `pitch` bytes, sent at each such
+  write once the surface is exported, and right after an `export` of a
+  surface holding them. The host writes them into the surface's resources
+  (as exported: that format and size, else `err`) before it answers, so
+  what an importer samples after the app's next commit is them; a later
+  picture of the surface is written over them as before. Without it an
+  exported surface the guest wrote showed black (or its last picture).
 - `release` (reserved): not used; exported resources live as long as their
   surface (the driver closes its handles after `surf_free`; importers keep
   theirs through their dmabufs).

@@ -34,8 +34,8 @@
 #                             etc/profile.d/kw-apt.sh; tools/commands.py)
 #   /usr/local/bin/docker     the docker shim: installs docker.io, docker-cli
 #                             and crun on first use, writes daemon.json for
-#                             this kernel, starts the service, defaults to
-#                             --network host; its runtime is
+#                             this kernel, starts the service, and defaults
+#                             to IPv4 bridge networking; its runtime is
 #                             /usr/local/libexec/kw-docker-runtime (crun
 #                             without a device cgroup)
 #   /usr/local/libexec/kw-binfmt  binfmt_misc's interpreter for x86_64 and
@@ -65,8 +65,8 @@
 # without the package lists and the cache (2026-11-19); with them the erofs
 # image is 56.9 MiB (lists 15.6, cache 16.3), the ext4 one 45.5 MiB with
 # zstd -19. Booting to the prompt reads neither (4 MiB of the erofs image
-# over HTTP, laid out in front by guest/lib/image.sh); the cache is part of
-# the warm set fetched after the boot (below). iconv to other charsets works as on Debian.
+# over HTTP, laid out in front by guest/lib/image.sh); apt reads the cache
+# lazily (below). iconv to other charsets works as on Debian.
 # DEBIAN_TARBALL=file overrides the pinned image (pins.sh);
 # KW_DEBIAN_APT_CACHE=0 leaves the cache out (no boot at build time).
 # KW_WLANDR=<file>: a local static aarch64 wlandr (e.g. a wland checkout's
@@ -391,13 +391,14 @@ awk 'NR == FNR { have[$0]; next } !($1 in have)' \
 mv "$stage/usr/lib/kw-commands.new" "$stage/usr/lib/kw-commands"
 
 # The warm set (guest/lib/image.sh): what apt reads offline, fetched in the
-# background after the boot: apt's programs and libraries, dpkg's state and
-# srcpkgcache.bin (16 MiB of the image), not the package lists (another
-# 15.6 MiB, of which apt-cache show reads only up to a package's record).
-# Plus apt's http method and dpkg's unpackers, which an install runs and no
-# offline trace reaches.
+# background once the guest first reads one of its files: apt's programs and
+# libraries and dpkg's state (about 7 MiB of the image), not srcpkgcache.bin
+# (16.3 MiB, which would triple it; read lazily, with read-ahead) nor the
+# package lists (another 15.6 MiB, of which apt-cache show reads only up to
+# a package's record). Plus apt's http method and dpkg's unpackers, which an
+# install runs and no offline trace reaches.
 KW_WARM_SCRIPT='apt-cache show bash >/dev/null; apt-cache policy >/dev/null; apt show bash >/dev/null 2>&1; apt-get -s install git >/dev/null; dpkg -l >/dev/null'
-KW_WARM_EXCLUDE='var/lib/apt/lists/*'
+KW_WARM_EXCLUDE='var/lib/apt/lists/* var/cache/apt/*.bin'
 KW_WARM_FILES='usr/lib/apt/methods/http usr/bin/dpkg-deb usr/bin/dpkg-split'
 distro_images debian "$stage" "$DEBIAN_TARBALL" "debian-$DEBIAN_VERSION" "${mktree_opts[@]}" "${user_owner[@]}"
 # apt in each final image takes the cache as it is: a new one would have

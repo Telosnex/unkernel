@@ -59,7 +59,7 @@ async function withGpu(kind: FakeDecoderKind, opts: VaOptions, gpu: VaGpu, fn: (
 	const host = startVa(prepareVa(opts, true, (m) => logs.push(m)), g.vsock, (m) => logs.push(m), gpu)!;
 	try {
 		g.connect();
-		assert.equal((await g.call({ op: "hello", version: 4 })).json.export, true);
+		assert.equal((await g.call({ op: "hello", version: 5 })).json.export, true);
 		assert.ok((await g.call({ op: "ctx", id: 7, profile: "vp9.0", width: 16, height: 16 })).json.r > 0);
 		await fn(g, host, fake, logs);
 	} finally {

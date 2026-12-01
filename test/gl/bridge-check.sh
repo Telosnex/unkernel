@@ -10,8 +10,9 @@
 #   relay    (the default) the stand-in: WebSocket -> vtest-bridge helper ->
 #            unix socket -> virgl_test_server
 #
-#   test/gl/bridge-check.sh [--wasm] [--glcheck|--glcount] [--strict-waits] [--server PATH]
-#                           [--single] [--loose] [--keep] [--transport websocket] [TEST...]
+#   test/gl/bridge-check.sh [--wasm] [--glcheck|--glcount] [--strict-waits] [--ubo N]
+#                           [--server PATH] [--single] [--loose] [--keep]
+#                           [--transport websocket] [TEST...]
 #
 # Starts the renderer side (relay: the server, configured as vtest-check.sh
 # configures its own, and the helper), the bridge and Chromium, runs
@@ -20,7 +21,10 @@
 # tears everything down. --single and --loose are vtest-check.sh's, for the
 # server of the relay. --transport websocket makes the page use WebSocket in
 # place of WebSocketStream. --strict-waits (--wasm) has the renderer answer
-# busy waits as vtest does (KW_VIRGL_STRICT_WAIT). --glcheck (--wasm) logs every WebGL call that
+# busy waits as vtest does (KW_VIRGL_STRICT_WAIT). --ubo N (--wasm) has the
+# page tell the renderer that WebGL2 has at most N uniform blocks per stage
+# (2N combined), as ANGLE on D3D11 has 12 (`--wasm --ubo 12 ubo12`).
+# --glcheck (--wasm) logs every WebGL call that
 # raises an error, slowly; --glcount the calls made most often (both fail
 # bridge-log by design). CHROMIUM names the browser (default:
 # chromium-headless, else Playwright's headless shell). Needs: what
@@ -51,6 +55,7 @@ while [ $# -gt 0 ]; do
 	--keep) keep=1; pass+=(--keep) ;;
 	--transport) query+="&transport=$2"; shift ;;
 	--strict-waits) query+="&wait=strict" ;;
+	--ubo) query+="&ubo=$2"; shift ;;
 	-*) pass+=("$1") ;;
 	*) tests+=("$1") ;;
 	esac

@@ -19,7 +19,8 @@
 // layout check then marks the module as needing
 // uniform_buffer_standard_layout: lib.rs).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::{HashMap, HashSet};
+use std::collections::BTreeMap;
 
 const OP_NAME: u32 = 5;
 const OP_MEMBER_NAME: u32 = 6;
@@ -432,7 +433,7 @@ fn repack(words: &[u32]) -> Option<Vec<u32>> {
 		i += n;
 	}
 	// var -> (sc, struct, words of the new array)
-	let mut targets: HashMap<u32, (u32, u32, u32)> = HashMap::new();
+	let mut targets: HashMap<u32, (u32, u32, u32)> = HashMap::default();
 	for &(v, sc, st) in &vars {
 		if !matches!(info.ty.get(&st), Some(Ty::Struct(_))) || !info.block.contains(&st) || info.buffer_block.contains(&st) {
 			continue;
@@ -463,7 +464,7 @@ fn repack(words: &[u32]) -> Option<Vec<u32>> {
 			_ => {}
 		}
 	}
-	let (mut gone, mut kept) = (HashSet::new(), HashSet::new());
+	let (mut gone, mut kept) = (HashSet::default(), HashSet::default());
 	for &(v, _, st) in &vars {
 		reach(&info, st, if targets.contains_key(&v) { &mut gone } else { &mut kept });
 	}
@@ -472,10 +473,10 @@ fn repack(words: &[u32]) -> Option<Vec<u32>> {
 	}
 	let drop_mat: HashSet<u32> = gone.difference(&kept).copied().collect();
 
-	let mut g = Gen { bound: words[3], uint: 0, consts: BTreeMap::new(), ptr_uint: HashMap::new(), words: 0 };
+	let mut g = Gen { bound: words[3], uint: 0, consts: BTreeMap::new(), ptr_uint: HashMap::default(), words: 0 };
 	g.uint = g.id();
 	let uvec4 = g.id();
-	let mut new_ty: HashMap<u32, (u32, u32, u32)> = HashMap::new(); // var -> (array, struct, pointer)
+	let mut new_ty: HashMap<u32, (u32, u32, u32)> = HashMap::default(); // var -> (array, struct, pointer)
 	let mut tv: Vec<u32> = targets.keys().copied().collect();
 	tv.sort();
 	for &v in &tv {
@@ -490,7 +491,7 @@ fn repack(words: &[u32]) -> Option<Vec<u32>> {
 
 	let mut out: Vec<u32> = Vec::with_capacity(words.len() + 256);
 	out.extend_from_slice(&words[..5]);
-	let mut ptrs: HashMap<u32, Ptr> = HashMap::new();
+	let mut ptrs: HashMap<u32, Ptr> = HashMap::default();
 	let (mut dec_at, mut var_at) = (None, None);
 	let mut in_fn = false;
 	let mut i = 5;

@@ -52,6 +52,8 @@ export const WallpaperIcon = (p: P) => <Icon {...p}><rect x="3" y="4.5" width="1
 /** A prompt: the console and the terminal windows. */
 export const PromptIcon = (p: P) => <Icon {...p}><path d="m5 7 5 5-5 5M12.5 17H19" /></Icon>;
 /** A globe: the preview of a web server in the guest. */
+/** An open book. */
+export const DocsIcon = (p: P) => <Icon {...p}><path d="M12 6.5C10.3 5 7.9 4.5 3.5 4.5v14c4.4 0 6.8.5 8.5 2 1.7-1.5 4.1-2 8.5-2v-14c-4.4 0-6.8.5-8.5 2ZM12 6.5v14" /></Icon>;
 export const PreviewIcon = (p: P) => <Icon {...p}><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z" /></Icon>;
 /** Nine squares: the launcher. */
 export const GridIcon = (p: P) => <Icon {...p}><rect x="4" y="4" width="4" height="4" rx="1" /><rect x="10" y="4" width="4" height="4" rx="1" /><rect x="16" y="4" width="4" height="4" rx="1" /><rect x="4" y="10" width="4" height="4" rx="1" /><rect x="10" y="10" width="4" height="4" rx="1" /><rect x="16" y="10" width="4" height="4" rx="1" /><rect x="4" y="16" width="4" height="4" rx="1" /><rect x="10" y="16" width="4" height="4" rx="1" /><rect x="16" y="16" width="4" height="4" rx="1" /></Icon>;
@@ -71,6 +73,8 @@ export const ChevronIcon = (p: P) => <Icon {...p}><path d="m9 6 6 6-6 6" /></Ico
 export const CopyIcon = (p: P) => <Icon {...p}><rect x="8.5" y="8.5" width="12" height="12" rx="2" /><path d="M15.5 8.5V5.5a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3" /></Icon>;
 /** A tick: done (a copy made). */
 export const CheckIcon = (p: P) => <Icon {...p}><path d="m5 12.5 4.5 4.5L19 7.5" /></Icon>;
+/** Two arrows, one up and one down: what moves between the host and the guest (the Transfers applet). */
+export const TransferIcon = ({ size = 14, ...p }: P) => <Icon size={size} {...p}><path d="M8 20V4M8 4 4.5 7.5M8 4l3.5 3.5M16 4v16M16 20l-3.5-3.5M16 20l3.5-3.5" /></Icon>;
 /** The About triangle (filled). */
 export const Triangle = ({ size = 11 }: { size?: number }) => (
 	<svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5 23 21.5H1Z" fill="currentColor" /></svg>
@@ -92,10 +96,52 @@ export const NetIcon = ({ off, size = 15, ...p }: P & { off?: boolean }) => (
 		{off && <path d="M4 4l16 16" />}
 	</Icon>
 );
+/**
+ * Tailscale's mark, a 3x3 grid of dots (the middle row and the centre of the bottom row
+ * solid, the others faint), filled in currentColor at the bar's icon size: the top bar's
+ * Tailscale item (TopBar.tsx). `kind` (tailscale.ts tailscaleKind()) changes its shape, not
+ * only its colour: "pending" only the centre dot solid; "attention" a badge cut into the top
+ * right corner; "error" struck through; "off" every dot faint.
+ */
+export function TailscaleMark({ kind = "ok", size = 14, className }: P & { kind?: "ok" | "pending" | "attention" | "error" | "off" }) {
+	const solid = (x: number, y: number) => kind === "off" ? false : kind === "pending" ? x === 12 && y === 12 : y === 12 || (x === 12 && y === 19);
+	const cut = kind === "attention" ? "kw-ts-cut-badge" : kind === "error" ? "kw-ts-cut-strike" : undefined;
+	return (
+		<svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" className={className}>
+			{cut && (
+				<mask id={cut}>
+					<rect width="24" height="24" fill="#fff" />
+					{kind === "attention" ? <circle cx="20" cy="4" r="5.5" fill="#000" /> : <path d="M2.5 2.5l19 19" stroke="#000" strokeWidth="5" strokeLinecap="round" />}
+				</mask>
+			)}
+			<g fill="currentColor" mask={cut ? `url(#${cut})` : undefined}>
+				{[5, 12, 19].flatMap((y) => [5, 12, 19].map((x) => <circle key={`${x},${y}`} cx={x} cy={y} r="2.7" fillOpacity={solid(x, y) ? 1 : 0.35} />))}
+			</g>
+			{kind === "attention" && <circle cx="20" cy="4" r="3.6" fill="currentColor" />}
+			{kind === "error" && <path d="M2.5 2.5l19 19" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />}
+		</svg>
+	);
+}
 /** Three stacked sheets: the distro (Settings). */
 export const LayersIcon = ({ size = 14, ...p }: P) => <Icon size={size} {...p}><path d="M12 3 2.5 8 12 13l9.5-5L12 3Z" /><path d="m2.5 12 9.5 5 9.5-5M2.5 16l9.5 5 9.5-5" /></Icon>;
 /** A compact keyboard, one row of keys and a space bar: the shortcuts (Settings' Keyboard). */
 export const KeysIcon = ({ size = 14, ...p }: P) => <Icon size={size} {...p}><rect x="2.5" y="6" width="19" height="12" rx="2" /><path d="M6.5 10h.01M10 10h.01M14 10h.01M17.5 10h.01M8 14h8" /></Icon>;
+/** A plug with its two pins and cable: the serial ports (Settings). */
+export const PlugIcon = ({ size = 14, ...p }: P) => <Icon size={size} {...p}><path d="M9 3v5M15 3v5M6.5 8h11v3.5a5.5 5.5 0 0 1-11 0V8ZM12 17v4" /></Icon>;
+/** A dot sending out two arcs to each side, a broadcast: the guest's listening servers (the Ports applet). */
+export const BroadcastIcon = ({ size = 14, ...p }: P) => <Icon size={size} {...p}><circle cx="12" cy="12" r="2" /><path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8" /></Icon>;
+/** The USB trident (Settings, the top bar). */
+export const UsbIcon = ({ size = 14, ...p }: P) => <Icon size={size} {...p}><path d="M12 21V5M12 5 9.5 8M12 5l2.5 3M12 17l-5-3v-3M12 14l5-3V9" /><circle cx="7" cy="10" r="1.2" /><path d="M16 7h2v2h-2z" /></Icon>;
+/** The Bluetooth rune (Settings, the top bar). */
+export const BluetoothIcon = ({ size = 14, ...p }: P) => <Icon size={size} {...p}><path d="m7 7.5 10 9-5 4.5V3l5 4.5-10 9" /></Icon>;
+/** A speaker (the top bar's Sound and media): with `waves` while it plays, a cross when `muted`. */
+export const SpeakerIcon = ({ size = 14, waves, muted, ...p }: P & { waves?: boolean; muted?: boolean }) => (
+	<Icon size={size} {...p}><path d="M3.5 9.5h3.5L11.5 5.5v13L7 14.5H3.5z" />{muted ? <path d="m15.5 9.5 5 5M20.5 9.5l-5 5" /> : waves && <path d="M15 9a4.2 4.2 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11" />}</Icon>
+);
+/** A microphone: the capsule on its stand. */
+export const MicIcon = ({ size = 14, ...p }: P) => <Icon size={size} {...p}><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7" /></Icon>;
+/** A video camera (the guest's camera). */
+export const CameraIcon = ({ size = 14, ...p }: P) => <Icon size={size} {...p}><rect x="2.5" y="6.5" width="13" height="11" rx="2" /><path d="m15.5 10.5 6-3.5v10l-6-3.5" /></Icon>;
 /** Crossing arrows: another wallpaper (DesktopSettings). */
 export const ShuffleIcon = ({ size = 16, ...p }: P) => <Icon size={size} {...p}><path d="M3 7h3.5c2 0 3.2 1 4.3 2.6l2.4 4.8C14.3 16 15.5 17 17.5 17H21M3 17h3.5c1.4 0 2.4-.5 3.2-1.4M14.3 8.4C15.1 7.5 16.1 7 17.5 7H21M18 4l3 3-3 3M18 14l3 3-3 3" /></Icon>;
 /** A push pin: keep this wallpaper (DesktopSettings). */

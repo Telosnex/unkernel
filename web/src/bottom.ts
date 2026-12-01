@@ -10,10 +10,14 @@
 // ResizeObserver made before wterm's (so its callback runs first), and
 // from keep(), which the caller runs synchronously in the viewport events
 // (before wterm's refit in the next animation frame).
+// System's kernel log (SystemInfo.tsx) uses it on its scroll container too,
+// and follows new lines while at().
 
 export interface Bottom {
 	/** Put the view back at the bottom if it was there and the element got shorter. */
 	keep(): void;
+	/** The view was at the bottom when it last scrolled (true before any scroll). */
+	at(): boolean;
 	dispose(): void;
 }
 
@@ -31,6 +35,7 @@ export function trackBottom(term: HTMLElement): Bottom {
 	term.addEventListener("scroll", onScroll, { passive: true });
 	return {
 		keep,
+		at: () => atBottom,
 		dispose() {
 			ro.disconnect();
 			term.removeEventListener("scroll", onScroll);

@@ -30,7 +30,7 @@
 //   64  char[64]       the image id (/usr/lib/kw-image), NUL-padded
 //  128  u64 background (length 136) the end of the warm set: what the first
 //                      commands after the boot read, [prefetch, background),
-//                      worth fetching once the boot is done; not past
+//                      worth fetching once the guest reads in it; not past
 //                      prefetch: none
 // The image id is a hash of the tree (guest/tools/mktree.py), so writing
 // the header does not change it. HttpBase (an image over HTTP) honours

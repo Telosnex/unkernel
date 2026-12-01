@@ -191,6 +191,8 @@ const HIGH_SPS = new Set([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 13
 export interface H264Vui {
 	/** VUI fields this module does not write (aspect ratio, timing, HRD, ...) were present (parse only) */
 	other?: boolean;
+	/** video_signal_type (parse only): video_format, video_full_range_flag, and colour_primaries, transfer_characteristics, matrix_coefficients where present */
+	signal?: { videoFormat: number; fullRange: boolean; colour: { primaries: number; transfer: number; matrix: number } | null };
 	bitstreamRestriction: { maxNumReorderFrames: number; maxDecFrameBuffering: number } | null;
 }
 
@@ -365,8 +367,9 @@ export function parseSps(rbsp: Uint8Array): H264Sps {
 		if (r.u(1)) (v.other = true), r.u(1);
 		if (r.u(1)) {
 			v.other = true;
-			r.u(4);
-			if (r.u(1)) r.u(24);
+			const videoFormat = r.u(3), fullRange = !!r.u(1);
+			v.signal = { videoFormat, fullRange, colour: null };
+			if (r.u(1)) v.signal.colour = { primaries: r.u(8), transfer: r.u(8), matrix: r.u(8) };
 		}
 		if (r.u(1)) (v.other = true), r.ue(), r.ue();
 		if (r.u(1)) (v.other = true), r.u(32), r.u(32), r.u(1);

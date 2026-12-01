@@ -38,10 +38,11 @@ import { h264Adapter } from "./va-h264.ts";
 import { hevcAdapter } from "./va-hevc.ts";
 import { vp9Adapter } from "./va-vp9.ts";
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
+import type { CameraFrameStore, CameraStoreStats } from "./camera.ts";
 
 /** The vsock port the host's decoder listens on (the guest's driver connects to CID 2 there). */
 export const VA_PORT = 1024;
-const VERSION = 4;
+const VERSION = 5;
 /** The largest frame the driver may send (a picture's buffers); a larger one ends the stream. */
 const MAX_FRAME = 64 << 20;
 /** Bytes of chunks kept since the last key chunk for a replay; beyond, a lost decoder needs the next key frame. */
@@ -88,6 +89,14 @@ export interface VaOptions {
 	upload?: "auto" | "cpu";
 	/** @internal Test hook: keep each GPU-drawn picture's NV12 too, for VaHost.reference(). */
 	verify?: boolean;
+	/**
+	 * Encode a camera buffer the driver imported (a kwcam dma-buf, GStreamer's
+	 * v4l2src io-mode=dmabuf) from the host's own copy of the camera's frame,
+	 * which the driver names by its id, instead of the pixels (va.md, Camera
+	 * to encoder). Default true; false: the host keeps no camera frames, and
+	 * such pictures' pixels are sent.
+	 */
+	camera?: boolean;
 }
 export type VaOption = boolean | VaOptions;
 
@@ -204,6 +213,14 @@ export interface VaStats {
 	uploadMs: number;
 	uploadFailed: number;
 	/**
+	 * Pixels the guest wrote into an exported surface (va/PROTOCOL.md "put":
+	 * vaPutImage, a derived image mapped for writing, e.g. ffmpeg's and mpv's
+	 * hwupload of software-decoded frames), written into its resources (also
+	 * counted in uploads), and their bytes.
+	 */
+	puts: number;
+	putBytes: number;
+	/**
 	 * Video processing outputs (BGRX surfaces) by path: drawn from the
 	 * VideoFrame into the surface's texture on the GPU (no CPU copy of the
 	 * pixels) and the time of those draws; converted from NV12 on the CPU
@@ -227,6 +244,8 @@ export interface VaStats {
 	contexts: VaContextStats[];
 	/** Encoding (va-enc.ts): pictures, chunks, where their pixels came from, recoveries; its contexts in `list`. */
 	encode: VaEncodeStats;
+	/** With a camera: the frames kept for encodes of camera buffers (camera.ts CameraFrameStore: ids made, kept, taken, missed). */
+	camera?: CameraStoreStats;
 }
 
 /** @internal VaHost.inject's test hooks. */
@@ -313,9 +332,9 @@ export function prepareVa(opt: VaOption | undefined, vsock: boolean, log: (msg: 
 }
 
 /** @internal createKernel's `va` once the kernel runs: a VaHost, or undefined. `gpu`: virtio-gpu 3D's renderer side, for zero-copy output. */
-export function startVa(prep: VaPrep | undefined, vsock: Vsock | undefined, log: (msg: string) => void, gpu?: VaGpu): VaHost | undefined {
+export function startVa(prep: VaPrep | undefined, vsock: Vsock | undefined, log: (msg: string) => void, gpu?: VaGpu, camera?: CameraFrameStore): VaHost | undefined {
 	if (!prep || !vsock) return undefined;
-	return new VaHost(vsock, prep.opts, log, gpu);
+	return new VaHost(vsock, prep.opts, log, gpu, camera);
 }
 
 // ---- codecs (va-codec.ts, one module per codec) ----
@@ -660,6 +679,8 @@ export interface VaShared {
 	/** encode contexts open, and the last few destroyed */
 	encOpen: Set<VaEncodeContextStats>;
 	encClosed: VaEncodeContextStats[];
+	/** the camera's frames by id (camera.ts), for encodes of camera buffers, or none */
+	camera?: CameraFrameStore;
 }
 
 /**
@@ -673,7 +694,7 @@ interface Binding {
 	uv: number;
 	width: number;
 	height: number;
-	/** the picture in them now (0: black, -1: nothing yet) */
+	/** the picture in them now (0: black, -1: nothing yet, -2: the guest's pixels, "put") */
 	pic: number;
 	/** a BGRX surface (a video processing output): one B8G8R8X8 resource, `y` */
 	rgb: boolean;
@@ -740,6 +761,7 @@ export class VaSession {
 					return { profiles: st.encode, modes: st.encodeModes as EncSupport["modes"], support: {} };
 				},
 				source: (pic, surface, use) => this.#encSource(pic, surface, use),
+				camera: shared.camera && opts.camera !== false ? (id, w, h) => shared.camera!.take(id, w, h) : undefined,
 			});
 	}
 
@@ -839,7 +861,11 @@ export class VaSession {
 				if (m.version !== VERSION) return this.#reply(m.r, { err: `the host speaks protocol version ${VERSION}, the driver ${m.version}` });
 				const st = await this.#probe();
 				if (st.state === "failed") return this.#reply(m.r, { err: st.error ?? "no decoder" });
-				return this.#reply(m.r, { version: VERSION, vendor: st.hardware ? "hardware offered" : "software", profiles: st.profiles, maxWidth: this.#maxW, maxHeight: this.#maxH, export: !!this.#shared.gpu, encode: this.#enc ? st.encodeModes : {} });
+				return this.#reply(m.r, {
+					version: VERSION, vendor: st.hardware ? "hardware offered" : "software", profiles: st.profiles, maxWidth: this.#maxW, maxHeight: this.#maxH, export: !!this.#shared.gpu, put: !!this.#shared.gpu,
+					encode: this.#enc ? st.encodeModes : {},
+					camera: !!(this.#enc && this.#shared.camera && this.#opts.camera !== false),
+				});
 			}
 			case "ctx":
 				if (m.entry === "enc") return this.#reply(m.r, this.#enc ? await this.#enc.ctx(m) : { err: "no VideoEncoder on this host" });
@@ -853,16 +879,19 @@ export class VaSession {
 			}
 			case "dec":
 				return this.#decode(m, bin);
-			case "enc":
-				// a picture the host cannot read still gets its notice (the driver waits for it)
+			case "enc": {
+				// a picture the host cannot read still gets its notice (the driver waits for it); one naming a camera
+				// frame is a request: the reply says whether the host took it (else the driver sends the pixels)
+				let refused: string | undefined;
 				try {
 					if (!this.#enc) throw new Error("no VideoEncoder on this host");
-					this.#enc.enc(m, bin);
+					refused = this.#enc.enc(m, bin);
 				} catch (e) {
 					this.#out({ ev: "coded", pic: Number(m.pic), err: why(e) });
 					this.#log(`[host] va: enc: ${why(e)}`);
 				}
-				return;
+				return this.#reply(m.r, refused ? { err: refused } : {});
+			}
 			case "wait": {
 				const w = this.#pics.get(m.pic);
 				// a video processing output waits for its input
@@ -895,6 +924,8 @@ export class VaSession {
 				return;
 			case "export":
 				return this.#reply(m.r, await this.#export(m));
+			case "put":
+				return this.#reply(m.r, this.#put(m, bin));
 			case "vpp":
 				return this.#vpp(m);
 			default:
@@ -1929,6 +1960,42 @@ export class VaSession {
 		return {};
 	}
 
+	/**
+	 * The guest's pixels of an exported surface (va/PROTOCOL.md "put": what it
+	 * wrote with vaPutImage or through a derived image) into its resources,
+	 * before the reply, so a compositor sampling them after the guest's next
+	 * commit shows them. NV12 in nv12Layout() or BGRX rows of `pitch` bytes,
+	 * the surface's size and format as exported.
+	 */
+	#put(m: any, bin: Uint8Array): object {
+		const gpu = this.#shared.gpu;
+		const b = this.#bound.get(Number(m.surface));
+		if (!gpu || !b) return { err: "the surface is not exported" };
+		const w = Number(m.width), h = Number(m.height), rgb = m.format === "BGRX", pitch = Number(m.pitch);
+		if (rgb !== b.rgb || w !== b.width || h !== b.height) return { err: `${m.format} ${w}x${h} is not the surface as exported` };
+		if (rgb) {
+			if (!(Number.isSafeInteger(pitch) && pitch >= w * 4 && bin.length >= pitch * (h - 1) + w * 4)) return { err: "a bad BGRX layout" };
+			const t = now();
+			let ok = false;
+			try {
+				ok = gpu.write(b.y, { x: 0, y: 0, width: w, height: h }, (dst) => {
+					if (dst.length !== w * h * 4) throw new Error("another format");
+					for (let y = 0; y < h; y++) dst.set(bin.subarray(y * pitch, y * pitch + w * 4), y * w * 4);
+				});
+			} catch {}
+			b.extent = [w, h];
+			b.ref = undefined;
+			if (!this.#counted(b, ok, w * h * 4, t)) return { err: "the renderer has no such resource (or no renderer)" };
+		} else {
+			if (bin.length < nv12Layout(w, h).size) return { err: "a short NV12 picture" };
+			if (!this.#writePlanes(b, bin, w, h)) return { err: "the renderer has no such resource (or no renderer)" };
+		}
+		b.pic = -2;
+		this.#stats.puts++;
+		this.#stats.putBytes += bin.length;
+		return {};
+	}
+
 	/** A done picture into its surface's exported resources, if the surface has some (the stand-in for a failed one, as a readback gets). */
 	#upload(p: Picture): boolean {
 		const b = this.#bound.get(p.surface);
@@ -2133,7 +2200,7 @@ export class VaHost {
 		stats: {
 			connections: 0, opened: 0, bytesIn: 0, bytesOut: 0, decoders: 0, pictures: 0, hidden: 0, frames: 0, readbacks: 0, bytesRead: 0, showExisting: 0, failed: 0, errors: 0, reclaims: 0,
 			flushes: 0, replays: 0, replayed: 0, restarts: 0, holdFires: 0, fillers: 0, dropped: 0, modeSwitches: 0, fallbacks: 0, exports: 0, exported: 0, uploads: 0,
-			uploadBytes: 0, uploadMs: 0, uploadFailed: 0, gpuUploads: 0, gpuUploadMs: 0, cpuConversions: 0, cpuConversionMs: 0, gpuFallbacks: {}, copies: 0, copyMs: 0,
+			uploadBytes: 0, uploadMs: 0, uploadFailed: 0, puts: 0, putBytes: 0, gpuUploads: 0, gpuUploadMs: 0, cpuConversions: 0, cpuConversionMs: 0, gpuFallbacks: {}, copies: 0, copyMs: 0,
 			framesHeld: 0, framesHeldPeak: 0, framesEvicted: 0, contexts: [], encode: encodeStats(),
 		},
 		open: new Set(),
@@ -2148,10 +2215,11 @@ export class VaHost {
 	#down = false;
 
 	/** @internal Use createKernel({ va }). */
-	constructor(vsock: Vsock, opts: VaOptions, log: (msg: string) => void, gpu?: VaGpu) {
+	constructor(vsock: Vsock, opts: VaOptions, log: (msg: string) => void, gpu?: VaGpu, camera?: CameraFrameStore) {
 		this.#opts = opts;
 		this.#log = log;
 		this.#shared.gpu = gpu;
+		this.#shared.camera = camera;
 		this.#listener = vsock.listen(VA_PORT, (conn) => this.#serve(conn));
 		const what = `WebCodecs VideoDecoder, asked on the guest's first VA-API connection, on vsock port ${VA_PORT}; ${gpu ? "zero-copy output through virtio-gpu" : "readback only (no virtio-gpu device with 3D)"}`;
 		log(`[host] va: ${what}`);
@@ -2168,7 +2236,8 @@ export class VaHost {
 	get stats(): VaStats {
 		const contexts = [...this.#shared.open, ...this.#shared.closed].map((c) => ({ ...c, adapter: { ...c.adapter } }));
 		const encode = { ...this.#stats.encode, list: [...this.#shared.encOpen, ...this.#shared.encClosed].map((c) => ({ ...c })) };
-		return { ...this.#stats, gpuFallbacks: { ...this.#stats.gpuFallbacks }, contexts, encode };
+		encode.cameraFallbacks = { ...encode.cameraFallbacks };
+		return { ...this.#stats, gpuFallbacks: { ...this.#stats.gpuFallbacks }, contexts, encode, ...(this.#shared.camera ? { camera: this.#shared.camera.stats() } : {}) };
 	}
 
 	/**

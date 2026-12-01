@@ -9,8 +9,9 @@
  *
  *   kwbox TOOL [ARG...]   run TOOL: tty (kwtty.c), 9p (kw9p.c), vsock
  *                         (kwvsock.c), shm (kwshm.c), wasi (kwwasi.c), cmd
- *                         (kwcmd.c), vtest (gl/bridge/vtest-bridge.c, the
- *                         guest GL forwarder: vtest clients to the host),
+ *                         (kwcmd.c), hotplug (kwhotplug.c), vtest
+ *                         (gl/bridge/vtest-bridge.c, the guest GL
+ *                         forwarder: vtest clients to the host),
  *                         with argv[0] and the process name (comm) the
  *                         program's own (kwtty, ..., vtest-bridge), so ps,
  *                         top and pidof tell the tools apart and their
@@ -48,13 +49,14 @@
 #endif
 
 typedef int tool_main(int argc, char **argv);
-tool_main kwtty_main, kw9p_main, kwvsock_main, kwshm_main, kwwasi_main, kwcmd_main, vtest_bridge_main;
+tool_main kwtty_main, kw9p_main, kwvsock_main, kwshm_main, kwwasi_main, kwcmd_main, kwhotplug_main, vtest_bridge_main;
 
 /* kwbox's name for each, and the program's own (argv[0], comm). */
 static const struct { const char *name, *prog; tool_main *main; } tools[] = {
 	{ "tty", "kwtty", kwtty_main }, { "9p", "kw9p", kw9p_main },
 	{ "vsock", "kwvsock", kwvsock_main }, { "shm", "kwshm", kwshm_main },
 	{ "wasi", "kwwasi", kwwasi_main }, { "cmd", "kwcmd", kwcmd_main },
+	{ "hotplug", "kwhotplug", kwhotplug_main },
 	{ "vtest", "vtest-bridge", vtest_bridge_main },
 };
 

@@ -10,7 +10,7 @@ base-test`), not in release bundles (guest.md). Run as `rdinit=/usr/bin/kwtest` 
 SMP), with and without `--no-jit`; it powers off on success (`kwtest: 0
 failure(s)`) and halts (exit 1) on failure. `kwtest isa` runs only the ISA
 checks; `kwtest smp` (as `rdinit=/usr/bin/kwtest -- smp`) runs only
-`uaccess:`, `smp:`, `lse smp:`, `excl smp:`, `move:` and `jit:`.
+`uaccess:`, `kwfb:`, `smp:`, `lse smp:`, `excl smp:`, `move:` and `jit:`.
 
 Built by `guest/base/build.sh` with `zig cc -target aarch64-linux-musl -mcpu=generic
 -static -O2 -s`. It needs kwemu's scalar FP and AdvSIMD arithmetic (Zig's
@@ -68,11 +68,18 @@ What it covers beyond syscalls:
 - kwfb (CLI `--display`, skipped otherwise): a second open of `/dev/fb0`
   fails with EBUSY while the first is open, while a forked child still
   holds the file, and while a mapping outlives `close()`; it opens again
-  after the child's exit and after `munmap`.
+  after the child's exit and after `munmap`. 200 mmaps beside a thread
+  (on another CPU when there is one) that changes the mode with
+  `FBIOPUT_VSCREENINFO` must each map the current buffer (a tag stored
+  through it reads back with `pread()`) and keep the mode (EBUSY).
 - `uaccess:` `read()` from a pipe into a userfaultfd page whose handler
   signals the reader before it supplies the page must return the data; a
   `FUTEX_WAKE_OP` add beside an LDXR/STXR add on the same word (on another
-  CPU when there is one) must lose no increment.
+  CPU when there is one) must lose no increment; `FUTEX_WAIT` (get_user)
+  and `getcpu` (put_user) on words another CPU stores to must never see or
+  leave a torn value, and both fault an untouched page in, fail with EFAULT
+  on a page they may not access, and `getcpu` writes a word across two
+  pages.
 - `config:` checks options (config.md); `input handlers` that no input
   handler besides evdev and sysrq is registered.
 - `smp:` (more than one CPU): three threads count to 900000 through atomic

@@ -14,10 +14,20 @@ import { glUrl, kernelSmpUrl, kernelUrl, vkShaderUrl } from "virtual:unkernel-ke
 
 export * from "../../js/core/index.ts";
 export { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB } from "../../js/web/memory.ts";
-export { DATA_DISK_NAME, importDataDisk, openDataDisk, openDistroDisk, resetDataDisk } from "../../js/web/disk.ts";
+export { DATA_DISK_NAME, DataDiskSpaceError, dataDiskInfo, fenceDataDisk, importDataDisk, openDataDisk, openDistroDisk, resetDataDisk } from "../../js/web/disk.ts";
+export type { DataDiskBackend, DataDiskInfo } from "../../js/web/disk.ts";
+export { opfsAvailable, opfsBlocker } from "../../js/web/opfs.ts";
 export { createAudioOut } from "../../js/web/audio.ts";
+export { createAudioIn } from "../../js/web/audio-in.ts";
+export { createCamera } from "../../js/web/camera.ts";
+export type { CameraColour } from "../../js/web/camera-encoder.ts";
 export { webCpuBlocker } from "../../js/web/cpu.ts";
 export { serveWasiPrograms } from "../../js/web/wasi.ts";
+export { WebSerialBackend, serialPortLabel, webSerial, webSerialBackend, webSerialBlocker } from "../../js/web/serial.ts";
+export type { WebSerialPort } from "../../js/web/serial.ts";
+export { WEB_BLUETOOTH_BLOCKLIST, WebBluetoothCentral, webBluetooth, webBluetoothAvailable, webBluetoothBlocker } from "../../js/web/bluetooth.ts";
+export { WebUsbBackend, webUsb, webUsbBackend, webUsbBlocker } from "../../js/web/usb.ts";
+export type { WebUsbDevice } from "../../js/web/usb.ts";
 
 /**
  * The kernel the page runs on one CPU: the base bundle (vmlinux32.wasm +
@@ -44,7 +54,7 @@ export { glUrl };
  */
 export { vkShaderUrl };
 
-const platform = webPlatform(kernelUrl, glUrl ?? undefined, vkShaderUrl ? {
+const platform = webPlatform(kernelUrl, glUrl ? { module: glUrl } : undefined, vkShaderUrl ? {
 	shaderWasm: vkShaderUrl,
 	load: async () => {
 		const [host, shader] = await Promise.all([import("../../js/core/vk-host.ts"), import("../../js/core/vk-shader.ts")]);

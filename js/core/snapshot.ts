@@ -17,9 +17,13 @@
 // and the snapshot lists them (`ttys`) for attach().
 
 import type { BlockDevice, DiskSnapshotState } from "./block.ts";
+import type { CameraSnapshot } from "./camera.ts";
 import type { DisplaySnapshot } from "./display.ts";
 import type { InputSnapshot } from "./input.ts";
 import type { ShmSnapshot } from "./shm.ts";
+import type { SerialSnapshot } from "./serial.ts";
+import type { BluetoothSnapshot } from "./bluetooth.ts";
+import type { UsbSnapshot } from "./usb.ts";
 import type { SoundSnapshot } from "./sound.ts";
 import type { TtySessionSnapshot } from "./tty.ts";
 import type { VirtioTransportSnapshot } from "./virtio.ts";
@@ -34,6 +38,10 @@ export interface DeviceSnapshots {
 	display?: DisplaySnapshot | null;
 	input?: InputSnapshot | null;
 	sound?: SoundSnapshot | null;
+	/** The sound card's capture stream (the soundIn option). */
+	soundIn?: SoundSnapshot | null;
+	/** kwcam: the stream that was running (the camera option). */
+	camera?: CameraSnapshot | null;
 	vsock?: VsockSnapshot | null;
 	shm?: ShmSnapshot | null;
 	/** The MAC the guest's kwnet got. */
@@ -44,11 +52,31 @@ export interface DeviceSnapshots {
 	 * model itself has nothing to keep.
 	 */
 	gpu?: { transport: VirtioTransportSnapshot[] } | null;
+	/**
+	 * kwserial: the port count and the ports the guest had open, which a
+	 * restore hangs up. No port state. Not checked against the restoring
+	 * machine (not one of DeviceKind): without the serial option its opens
+	 * get ENODEV, and a machine saved without it never registered a port.
+	 */
+	serial?: SerialSnapshot | null;
+	/**
+	 * kwbt: the last controller id handed out. No controller state: the
+	 * restored kernel drops its hci0, and whatever the restoring machine
+	 * attaches comes as a new id. Not checked (not one of DeviceKind):
+	 * restored without the option, the guest has no adapter.
+	 */
+	bluetooth?: BluetoothSnapshot | null;
+	/**
+	 * kwusb: the port count and the slots that had a device, which a
+	 * restored guest sees disconnected. No device state; not checked against
+	 * the restoring machine (not one of DeviceKind).
+	 */
+	usb?: UsbSnapshot | null;
 }
 
 /** The devices of DeviceSnapshots that a restore must find configured, or not, as saved. */
-export type DeviceKind = "display" | "sound" | "vsock" | "shm" | "network" | "gpu";
-const DEVICE_KINDS: readonly DeviceKind[] = ["display", "sound", "vsock", "shm", "network", "gpu"];
+export type DeviceKind = "display" | "sound" | "soundIn" | "camera" | "vsock" | "shm" | "network" | "gpu";
+const DEVICE_KINDS: readonly DeviceKind[] = ["display", "sound", "soundIn", "camera", "vsock", "shm", "network", "gpu"];
 
 /** A saved machine (Kernel.snapshot()). */
 export interface KernelSnapshot {

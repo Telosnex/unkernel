@@ -284,6 +284,8 @@ const server = createServer(async (req, res) => {
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const query = new URLSearchParams();
 if (has("--worker")) query.set("worker", "1");
+// --camera: kwcam fed by the page's camera (js/web/camera.ts), Chromium's fake capture device
+if (has("--camera")) query.set("camera", "1");
 if (!push) query.set("push", "0");
 if (opt("--skip")) query.set("skip", opt("--skip"));
 if (opt("--cmd")) query.set("cmd", opt("--cmd"));
@@ -318,7 +320,7 @@ console.log(`== ${pageUrl}\n   output in ${out}`);
 const t0 = Date.now();
 // --gl: WebGL2 on ANGLE/SwiftShader (gl.md, Testing); --gl-flags replaces these
 const glFlags = gl ? opt("--gl-flags", "--use-angle=swiftshader --enable-unsafe-swiftshader").split(" ").filter(Boolean) : [];
-const chrome = spawn(browser, ["--headless", "--no-sandbox", "--disable-dev-shm-usage", "--no-first-run", ...glFlags, `--user-data-dir=${join(out, "chromium-profile")}`, pageUrl], { stdio: ["ignore", "ignore", "pipe"] });
+const chrome = spawn(browser, ["--headless", "--no-sandbox", "--disable-dev-shm-usage", "--no-first-run", ...glFlags, ...(has("--camera") ? ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] : []), `--user-data-dir=${join(out, "chromium-profile")}`, pageUrl], { stdio: ["ignore", "ignore", "pipe"] });
 let chromeErr = "";
 chrome.stderr.on("data", (d) => (chromeErr += d));
 const exited = new Promise((r) => chrome.on("exit", () => r(null)));
@@ -424,17 +426,19 @@ for (const [name, s] of Object.entries(res.steps).filter(([n]) => n.startsWith("
 }
 if (res.zero?.error) report("zero-copy steps", false, res.zero.error);
 for (const [name, s] of Object.entries(res.steps).filter(([n]) => n.startsWith("wl-"))) {
-	const [, vo, hw0] = /^wl-(gpu-next|gpu|dmabuf-wayland)-(vaapi-copy|vaapi-cpu|vaapi)-/.exec(name) ?? [];
+	const [, vo, hw0] = /^wl-(gpu-next|gpu|dmabuf-wayland)-(vaapi-copy|vaapi-cpu|vaapi|no)-/.exec(name) ?? [];
 	// vaapi-cpu: --hwdec=vaapi with video processing forced onto the CPU (VaOptions.upload "cpu"); a name ending in -cpu likewise
 	const onCpu = hw0 === "vaapi-cpu" || /-cpu$/.test(name), hw = hw0 === "vaapi-cpu" ? "vaapi" : hw0;
-	const hwUsed = new RegExp(`Using hardware decoding \\(${hw}\\)`).test(s.stdout);
+	// (--hwdec=no: mpv uploads each software-decoded frame into a VA surface, "put" to the host, nothing read back)
+	const sw = hw === "no";
+	const hwUsed = sw ? /HW-uploading to vaapi/.test(s.stdout) && !/Using hardware decoding/.test(s.stdout) : new RegExp(`Using hardware decoding \\(${hw}\\)`).test(s.stdout);
 	const f = s.wl?.frame, t = s.time, n = t?.frames ?? 0;
 	const fps = t ? (n / t.wall).toFixed(1) : "?", cpu = t ? (((t.user + t.sys) * 1000) / n).toFixed(1) : "?";
 	// zero-copy: nothing read back and every frame uploaded on the host (dmabuf-wayland: drawn on the GPU from the
 	// VideoFrame, all but the frames before mpv exported its BGRX surfaces, or converted on the CPU where forced);
 	// the copy path: every frame read back
 	const gpuPath = vo === "dmabuf-wayland" && hw === "vaapi" ? (onCpu ? s.va.cpuConversions >= n * 0.9 && s.va.gpuUploads === 0 : s.va.gpuUploads >= n * 0.9) : true;
-	const path = hw === "vaapi" ? s.va.readbacks === 0 && s.va.uploads + s.va.gpuUploads >= n * 0.9 && gpuPath : s.va.readbacks >= n * 0.9;
+	const path = sw ? s.va.readbacks === 0 && s.va.puts >= n * 0.9 : hw === "vaapi" ? s.va.readbacks === 0 && s.va.uploads + s.va.gpuUploads >= n * 0.9 && gpuPath : s.va.readbacks >= n * 0.9;
 	// the sampled frame (what the compositor shows) against the CPU path's conversion of that picture: BT.601/709
 	// by the browser (libyuv on this host's software frames; a GPU shader for hardware ones) is not bit-defined
 	// against the host's 16.16 fixed point: mean difference at most 2 a channel, 99% within 8
@@ -443,8 +447,24 @@ for (const [name, s] of Object.entries(res.steps).filter(([n]) => n.startsWith("
 	const ok = s.exitCode === 0 && hwUsed && path && s.wl.gpuCommits >= n * 0.5 && !!f && f.colours > 500 && close;
 	const gpuNote = vo === "dmabuf-wayland" ? `; video processing: ${s.va.gpuUploads} on the GPU (${(s.va.gpuUploadMs / Math.max(1, s.va.gpuUploads)).toFixed(2)} ms each), ${s.va.cpuConversions} on the CPU (${(s.va.cpuConversionMs / Math.max(1, s.va.cpuConversions)).toFixed(2)} ms each, convert + upload), ${s.va.copies} copies to NV12 (${(s.va.copyMs / Math.max(1, s.va.copies)).toFixed(2)} ms each)${Object.keys(s.va.gpuFallbacks ?? {}).length ? `, CPU because ${JSON.stringify(s.va.gpuFallbacks)}` : ""}, frames held at most ${s.va.framesHeldPeak} (${s.va.framesHeld} now, ${s.va.framesEvicted} over the cap), frames' colour space ${s.va.colorSpace}${d ? `; sampled frame against the CPU path's: ${d.error ?? `max ${d.max}, mean ${d.mean}, 99% within ${d.p99}`}` : ""}` : "";
 	// --vo=gpu and dmabuf-wayland (through video processing to BGRX) are judged; gpu-next is reported
-	report(`mpv --vo=${vo} --hwdec=${hw}${onCpu ? " (video processing on the CPU)" : ""}, ${name.replace(/^wl-(gpu-next|gpu|dmabuf-wayland)-(vaapi-copy|vaapi-cpu|vaapi)-/, "")}`, vo === "gpu-next" ? ok || null : ok,
-		`exit ${s.exitCode}; ${hwUsed ? `uses ${hw}` : "no hwdec"}; ${fps} frames/s, guest CPU ${cpu} ms a frame (wall ${t?.wall ?? "?"} s, user ${t?.user ?? "?"}, sys ${t?.sys ?? "?"}); host: ${s.va.readbacks} readbacks (${((s.va.bytesRead ?? 0) / 1048576).toFixed(0)} MiB), ${s.va.exports} exports, ${s.va.uploads} uploads (${(s.va.uploadMs / Math.max(1, s.va.uploads)).toFixed(2)} ms each)${gpuNote}; wland: ${s.wl.gpuCommits} commits by GPU resource, ${s.wl.shmCommits} other, resolve ${s.wl.resolveMs?.toFixed(2) ?? "?"} ms each, frame ${f ? `${f.width}x${f.height} ${f.colours} colours, luma ${f.luma}` : "none"}; ${s.stdout.trim().split("\n").filter((l) => /VO: \[|interop|not supported|rror|ailed/.test(l) && !/List of enabled|hook command/.test(l)).slice(0, 4).join(" | ")}`);
+	report(`mpv --vo=${vo} --hwdec=${hw}${onCpu ? " (video processing on the CPU)" : ""}, ${name.replace(/^wl-(gpu-next|gpu|dmabuf-wayland)-(vaapi-copy|vaapi-cpu|vaapi|no)-/, "")}`, vo === "gpu-next" ? ok || null : ok,
+		`exit ${s.exitCode}; ${sw ? (hwUsed ? `hw-uploads to vaapi, ${s.va.puts} puts (${((s.va.putBytes ?? 0) / 1048576).toFixed(0)} MiB)` : "no hwupload") : hwUsed ? `uses ${hw}` : "no hwdec"}; ${fps} frames/s, guest CPU ${cpu} ms a frame (wall ${t?.wall ?? "?"} s, user ${t?.user ?? "?"}, sys ${t?.sys ?? "?"}); host: ${s.va.readbacks} readbacks (${((s.va.bytesRead ?? 0) / 1048576).toFixed(0)} MiB), ${s.va.exports} exports, ${s.va.uploads} uploads (${(s.va.uploadMs / Math.max(1, s.va.uploads)).toFixed(2)} ms each)${gpuNote}; wland: ${s.wl.gpuCommits} commits by GPU resource, ${s.wl.shmCommits} other, resolve ${s.wl.resolveMs?.toFixed(2) ?? "?"} ms each, frame ${f ? `${f.width}x${f.height} ${f.colours} colours, luma ${f.luma}` : "none"}; ${s.stdout.trim().split("\n").filter((l) => /VO: \[|interop|not supported|rror|ailed/.test(l) && !/List of enabled|hook command/.test(l)).slice(0, 4).join(" | ")}`);
+}
+// the camera in mpv (--camera): what it got, software conversions in the guest ([autoconvert]), VO reconfigurations, frames/s
+// (the camera's rate at most) and the guest's CPU a frame; judged: it ran, presented by GPU resource, a picture, and no
+// software conversion for plain mpv and the planar formats; H.264 through vaapi (the host decodes) or hw-uploaded ("put")
+for (const [name, s] of Object.entries(res.steps).filter(([n]) => n.startsWith("mpvcam-"))) {
+	const t = s.time, n = t?.frames ?? 0, f = s.wl?.frame;
+	const conv = s.stdout.split("\n").filter((l) => /\[autoconvert\]/.test(l)).map((l) => l.replace(/^.*\[autoconvert\] /, ""));
+	const vos = s.stdout.split("\n").filter((l) => /VO: \[/.test(l)).map((l) => l.replace(/^.*VO: /, ""));
+	const dm = /Decoder format: (\S+) \[[^\]]*\] (\S+)/.exec(s.stdout), fmt = dm ? `${dm[2]} ${dm[1]}` : "?";
+	const h264 = /-h264-/.test(name), vaapi = /-vaapi-/.test(name);
+	const swConv = conv.filter((c) => /Converting/.test(c) && !/HW-uploading/.test(c));
+	// (Chromium's fake camera: a green field, a pacman and a counter, some 50 to 100 colours; black is 1)
+	const ok = s.exitCode === 0 && s.wl.gpuCommits >= n * 0.5 && !!f && f.colours > 20 &&
+		(h264 ? (vaapi ? /Using hardware decoding \(vaapi\)/.test(s.stdout) : s.va.puts >= n * 0.5) : /yuyv/.test(name) || swConv.length === 0);
+	report(`mpv on the camera, ${name.slice(7)}`, ok,
+		`exit ${s.exitCode}; ${fmt}; ${t ? (n / t.wall).toFixed(1) : "?"} frames/s, guest CPU ${t ? (((t.user + t.sys) * 1000) / n).toFixed(1) : "?"} ms a frame (wall ${t?.wall ?? "?"} s); autoconvert: ${conv.join(" | ") || "none"}; VO configured ${vos.length}x: ${[...new Set(vos)].join(" | ")}; ${/No video PTS/.test(s.stdout) ? "no video PTS (made up)" : "PTS ok"}; host: ${s.va.puts ?? 0} puts, video processing ${s.va.gpuUploads} on the GPU and ${s.va.cpuConversions} on the CPU${Object.keys(s.va.gpuFallbacks ?? {}).length ? ` (${JSON.stringify(s.va.gpuFallbacks)})` : ""}; wland: ${s.wl.gpuCommits} commits by GPU resource, frame ${f ? `${f.width}x${f.height} ${f.colours} colours, luma ${f.luma}` : "none"}`);
 }
 // ffmpeg scale_vaapi=format=bgr0 + hwdownload (BGRX read back, converted on the host's CPU) against swscale's
 // conversion of the same NV12 with the matrix and ranges ffmpeg asked for: about 40 dB here, what is left being
@@ -492,6 +512,46 @@ for (const [step, s] of Object.entries(res.steps).filter(([n]) => /^enc-/.test(n
 {
 	const s = res.steps["enc-va-encode-put"];
 	if (s) report("encode va-encode vaPutImage 641x361", s.exitCode === 0 && /va-encode: 30 frames/.test(s.stdout) && s.stdout.trim().split("\n").pop() === "30", s.stdout.trim().split("\n").join(" | "));
+}
+// the camera to the encoder (--camera; check-page.js cameraSteps): pictures of camera buffers taken from the host's own
+// copy of the frame (camera) or their pixels sent (uploads, cameraFallbacks by why); every frame encoded and decoding
+{
+	const camNote = (st) => {
+		const e = st.va.enc ?? {}, n = e.pictures || 1, fb = Object.entries(e.cameraFallbacks ?? {}).map(([k, v]) => `${v} ${k}`).join(", ");
+		const fps = /([\d.]+) frames\/s/.exec(st.stdout)?.[1], end = /vaEndPicture ([\d.]+) ms/.exec(st.stdout)?.[1], wall = /wall ([\d.]+)/.exec(st.stdout)?.[1];
+		const cpu = /guest cpu ([\d.]+) ([\d.]+)/.exec(st.stdout);
+		const frameCount = Number(st.stdout.trim().split("\n").filter((l) => /^\d+$/.test(l.trim())).pop() ?? 90);
+		return `${e.pictures} pictures: ${e.camera} from the camera's frames (${e.cameraFrames} its VideoFrame), ${e.uploads} sent (${((e.uploadBytes ?? 0) / 1048576).toFixed(1)} MiB)${fb ? ` [${fb}]` : ""}; vsock in ${((st.va.bytesIn ?? 0) / n / 1024).toFixed(0)} KiB a picture, host frame making ${((e.frameMs ?? 0) / n).toFixed(2)} ms a picture${st.va.store ? `, store copies ${(st.va.store.copyMs / Math.max(1, st.va.store.ids)).toFixed(2)} ms a frame` : ""}${cpu ? `; guest CPU ${(((Number(cpu[1]) + Number(cpu[2])) * 1000) / n).toFixed(1)} ms a frame (user+sys)` : ""}${fps ? `; ${fps} frames/s, vaEndPicture ${end} ms` : wall ? `; ${(frameCount / Number(wall)).toFixed(1)} frames/s with start-up (wall ${Number(wall).toFixed(1)} s)` : ""}`;
+	};
+	const frames = (st) => Number(st.stdout.trim().split("\n").filter((l) => /^\d+$/.test(l.trim())).pop() ?? -1);
+	for (const [step, st] of Object.entries(res.steps).filter(([n]) => /^cam-/.test(n))) {
+		const e = st.va.enc ?? {}, fb = e.cameraFallbacks ?? {}, n = e.pictures ?? 0;
+		const want = /-writable$/.test(step) ? 30 : /^cam-identity$/.test(step) ? 45 : /^cam-gst-dmabuf/.test(step) ? 12 : 90;
+		let ok = st.exitCode === 0 && frames(st) === want && n === want && !e.failed;
+		// on: all but the first few (black until the camera runs, the first one asked for) from the camera's frames
+		if (/^cam-(va-encode-\d+|gst-dmabuf|identity)$/.test(step)) ok &&= e.camera >= n - (step === "cam-gst-dmabuf" ? 5 : 12) && e.uploads === n - e.camera;
+		// off, writable, the copy paths: every picture's pixels sent
+		if (/-off$/.test(step)) ok &&= e.camera === 0 && e.uploads === n && (fb.off ?? 0) === n;
+		if (/-writable$/.test(step)) ok &&= e.camera === 0 && (fb.writable ?? 0) >= n - 12;
+		if (/^cam-(gst-mmap|ffmpeg)$/.test(step)) ok &&= e.camera === 0 && e.uploads === n;
+		let extra = "";
+		if (step === "cam-identity") {
+			// each decoded frame against its own raw frame, the next and the one before: its own must be the best (within 0.5 dB:
+			// the fake camera at 20 fps gives a 30 fps stream frames twice), and distinct from a neighbour often enough to tell
+			const col = (f) => (new RegExp(`/tmp/cam/${f}.txt: (.*)`).exec(st.stdout)?.[1] ?? "").trim().split(/\s+/).map((v) => (v === "inf" ? 99 : Number(v)));
+			const own = col("own"), next = col("next"), prev = col("prev");
+			let worse = 0, distinct = 0, minOwn = Infinity;
+			own.forEach((p, i) => {
+				const nb = Math.max(next[i] ?? -1, i > 0 ? (prev[i - 1] ?? -1) : -1);
+				minOwn = Math.min(minOwn, p);
+				if (p < nb - 0.5) worse++;
+				if (p > nb + 3) distinct++;
+			});
+			ok &&= own.length === want && minOwn >= 30 && worse === 0 && distinct >= 5;
+			extra = `; PSNR against its own raw frame min ${minOwn.toFixed(1)} dB, ${worse} frames closer to a neighbour, ${distinct} clearly distinct from both`;
+		}
+		report(`camera ${step.slice(4)}`, ok, `exit ${st.exitCode}; ${frames(st)} frames decode; ${camNote(st)}${extra}; ${(st.ms / 1000).toFixed(1)} s${st.exitCode ? `; ${st.stderr.trim().split("\n").slice(-3).join(" | ")}` : ""}`);
+	}
 }
 if (res.steps.cmd) console.log(`--cmd (exit ${res.steps.cmd.exitCode}):\n${res.steps.cmd.stdout}${res.steps.cmd.stderr}`);
 if (res.gl) console.log(`gl ${JSON.stringify(res.gl.status)}; gpu ${JSON.stringify(res.gl.gpu)}`);

@@ -23,6 +23,7 @@
 // B-frames, no hidden frames) so apps stay on what can be honoured.
 
 import type { VaBuffer, VaPicture } from "./va-codec.ts";
+import type { CameraStoredFrame } from "./camera.ts";
 
 /** VA buffer types (va.h VABufferType) of encoding. */
 export const VA_ENC_BUF = { coded: 21, sequence: 22, picture: 23, slice: 24, packedHeaderParameter: 25, packedHeaderData: 26, misc: 27 } as const;
@@ -43,6 +44,8 @@ const STALL = [100, 2000, 1000] as const;
 const RECOVER_MAX = 2;
 /** The colour space of the guest's NV12 (VA has none: what ffmpeg's swscale makes by default). */
 const GUEST_COLOUR = { primaries: "smpte170m", transfer: "smpte170m", matrix: "smpte170m", fullRange: false };
+/** The driver's reasons for sending a camera buffer's pixels (va/PROTOCOL.md "enc"), counted as such; anything else is "other". */
+const CAMERA_WHY = new Set(["off", "query", "not dequeued", "writable", "no id", "layout"]);
 /** Encode contexts kept in the stats after they are destroyed. */
 const CLOSED_KEPT = 8;
 
@@ -279,6 +282,20 @@ export interface VaEncodeStats {
 	decoded: number;
 	black: number;
 	keptBytes: number;
+	/**
+	 * Camera buffers the driver imported (va.md, Camera to encoder): pictures
+	 * encoded from the host's own copy of the camera frame the driver named
+	 * (camera: nothing sent), of those from the camera's VideoFrame itself
+	 * (cameraFrames: not even a copy on the host), and pictures of camera
+	 * buffers whose pixels were sent instead, by why (cameraFallbacks: the
+	 * host's refusals, "not kept yet", "gone", "size", "a bad id"; the
+	 * driver's, e.g. "not dequeued", "writable", "no id", "layout", "off").
+	 */
+	camera: number;
+	cameraFrames: number;
+	cameraFallbacks: Record<string, number>;
+	/** ms spent making the VideoFrames the encoder gets (a copy of NV12 bytes; a wrapper of a frame) */
+	frameMs: number;
 	/** pictures that failed; encoder errors, reclamations, stall flushes, encoders made again with the owed pictures encoded again, configure() for a new rate or size, configurations given up */
 	failed: number;
 	errors: number;
@@ -294,7 +311,10 @@ export interface VaEncodeStats {
 }
 
 export function encodeStats(): VaEncodeStats {
-	return { contexts: 0, opened: 0, encoders: 0, pictures: 0, chunks: 0, keyFrames: 0, codedBytes: 0, uploads: 0, uploadBytes: 0, kept: 0, decoded: 0, black: 0, keptBytes: 0, failed: 0, errors: 0, reclaims: 0, flushes: 0, recoveries: 0, reconfigures: 0, fallbacks: 0, hidden: 0, list: [] };
+	return {
+		contexts: 0, opened: 0, encoders: 0, pictures: 0, chunks: 0, keyFrames: 0, codedBytes: 0, uploads: 0, uploadBytes: 0, kept: 0, decoded: 0, black: 0, keptBytes: 0,
+		camera: 0, cameraFrames: 0, cameraFallbacks: {}, frameMs: 0, failed: 0, errors: 0, reclaims: 0, flushes: 0, recoveries: 0, reconfigures: 0, fallbacks: 0, hidden: 0, list: [],
+	};
 }
 
 // ---- the session side ----
@@ -327,6 +347,8 @@ export interface EncHost {
 	support(): Promise<EncSupport>;
 	/** a decoded picture of this surface: `use` runs when it is done (synchronously then: its frame is open only during the call), null where there is none */
 	source(pic: number, surface: number, use: (s: EncSource | null) => void): void;
+	/** the camera frame `id` names, NV12 of that size (its VideoFrame, if any, valid during the call), or why not; absent: none kept here */
+	camera?: (id: unknown, width: number, height: number) => CameraStoredFrame | string;
 }
 
 /** The pixels a picture is encoded from. */
@@ -488,17 +510,35 @@ export class VaEncoders {
 		this.#h.stats.keptBytes = 0;
 	}
 
-	/** `enc`: one VA encode picture (its buffers, then its input's pixels when sent). */
-	enc(m: any, bin: Uint8Array): void {
+	/**
+	 * `enc`: one VA encode picture (its buffers, then its input's pixels when
+	 * sent). One naming a camera frame (`src.camera`) that the host does not
+	 * have returns why, and nothing else happens: the driver sends the
+	 * pixels instead (with the same picture id).
+	 */
+	enc(m: any, bin: Uint8Array): string | undefined {
 		const st = this.#h.stats;
-		st.pictures++;
 		const pic = Number(m.pic), surface = Number(m.surface);
 		if (!(pic > 0) || !Number.isSafeInteger(pic)) throw new Error(`a bad picture id ${m.pic}`);
 		const c = this.#ctxs.get(Number(m.ctx));
-		const fail = (why: string) => {
+		const src = m.src && typeof m.src === "object" ? m.src : {};
+		// a camera frame the host keeps, or why not (before anything is counted: the driver sends the pixels then)
+		let cam: Input | null = null;
+		if (src.camera !== undefined && c && !c.closing) {
+			const r = this.#camera(src.camera);
+			if (typeof r === "string") {
+				st.cameraFallbacks[r] = (st.cameraFallbacks[r] ?? 0) + 1;
+				return r;
+			}
+			cam = r;
+		}
+		st.pictures++;
+		const fail = (why: string): undefined => {
 			st.failed++;
 			if (c) c.info.failed++;
+			if (cam?.kind === "frame") cam.frame.close();
 			this.#notice({ ev: "coded", pic, err: why });
+			return undefined;
 		};
 		if (!c || c.closing) return fail(`no encode context ${m.ctx}`);
 		c.info.pictures++;
@@ -524,9 +564,19 @@ export class VaEncoders {
 			this.#once("hidden", `[host] va: ${c.kind.label} encode: the app asks for hidden frames (show_frame 0), which WebCodecs does not make: encoded shown (the stream stays valid; a player shows them)`);
 		}
 		const job: Job = { pic, surface, params, input: null, ready: false, failed: null, kept: false, rc: this.#misc(bufs, params), ts: 0, seq: 0, t0: now() };
-		const src = m.src && typeof m.src === "object" ? m.src : {};
 		try {
-			if (src.pixels) {
+			if (cam) {
+				// the camera's frame in that buffer: nothing crossed
+				job.input = cam;
+				job.ready = true;
+				cam = null;
+				st.camera++;
+			} else if (src.pixels) {
+				// (a camera buffer's pixels: why the driver could not name its frame)
+				if (typeof src.why === "string" && src.why !== "host") {
+					const why = CAMERA_WHY.has(src.why) ? src.why : "other";
+					st.cameraFallbacks[why] = (st.cameraFallbacks[why] ?? 0) + 1;
+				}
 				const p = src.pixels, w = Number(p.width), hh = Number(p.height), pitch = Number(p.pitch), gen = Number(p.gen);
 				if (!(Number.isInteger(w) && Number.isInteger(hh) && Number.isInteger(pitch) && w > 0 && hh > 0 && w <= 16384 && hh <= 16384 && pitch >= w && pitch <= 65536)) throw new Error(`pixels of a bad layout (${p.width}x${p.height}, pitch ${p.pitch})`);
 				const n = pitch * hh + pitch * ((hh + 1) >> 1);
@@ -568,6 +618,32 @@ export class VaEncoders {
 		const due = this.#due();
 		this.#pump(c);
 		for (const what of due) this.#inject(c, what);
+	}
+
+	/**
+	 * `src.camera` ({id, width, height}): the camera frame the store has by
+	 * that id, NV12 of that size, as an input: the camera's VideoFrame
+	 * (cloned) where the store holds it and its colour space is the one the
+	 * guest's pixels get (so the stream is what the pixels would have made),
+	 * else the store's copy of the pixels (no copy here); or why not.
+	 */
+	#camera(sc: any): Input | string {
+		if (!this.#h.camera) return "not kept here";
+		const w = Number(sc?.width), h = Number(sc?.height);
+		if (!(Number.isInteger(w) && Number.isInteger(h) && w > 0 && h > 0 && w <= 16384 && h <= 16384)) return "size";
+		const e = this.#h.camera(sc?.id, w, h);
+		if (typeof e === "string") return e;
+		if (e.data.length !== w * h + w * ((h + 1) >> 1)) return "size";
+		const vf = e.frame, cs = vf?.colorSpace, vr = vf?.visibleRect;
+		if (vf && cs && cs.matrix === GUEST_COLOUR.matrix && cs.primaries === GUEST_COLOUR.primaries && cs.transfer === GUEST_COLOUR.transfer && cs.fullRange === false &&
+			(!vr || (vr.width === w && vr.height === h))) {
+			try {
+				const frame = vf.clone() as unknown as EncFrame;
+				this.#h.stats.cameraFrames++;
+				return { kind: "frame", frame, width: w, height: h };
+			} catch {}
+		}
+		return { kind: "nv12", data: e.data, pitch: w, uv: w * h, width: w, height: h };
 	}
 
 	/** The misc parameter buffers (VAEncMiscParameterBuffer: a u32 type, then its struct): rate control, frame rate. */
@@ -696,7 +772,9 @@ export class VaEncoders {
 			job.seq = ++c.seq;
 			job.ts = c.tsNext;
 			c.tsNext += dur;
+			const tf = now();
 			frame = this.#frame(job, dur);
+			this.#h.stats.frameMs += now() - tf;
 			const keyFrame = job.params.key || c.needKey;
 			c.needKey = false;
 			c.inflight.set(job.ts, job);

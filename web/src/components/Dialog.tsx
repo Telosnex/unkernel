@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// The page's alerts, sheets and cards, in the manner of macOS alerts on the
-// dark theme (style.css .alert, .btn): a flat near-black surface with a thin
+// The page's alerts, sheets and cards, in the manner of macOS alerts
+// (style.css .alert, .btn): a flat surface with a thin
 // even edge, a soft shadow and a 16 px radius; the unkernel mark on top (with
 // a caution, error or pause badge), a semibold centred title, a smaller muted
 // message, an optional detail line (a URL, in mono), an optional body, and
@@ -41,9 +41,9 @@ const SIZE: Record<AlertSize, string> = { alert: "", wide: "alert-wide", sheet: 
 
 const BADGES: Record<Exclude<AlertIcon, "mark">, ReactNode> = {
 	caution: <>
-		<path d="M12 2.6 22.8 21.2H1.2Z" fill="#f5a524" stroke="var(--alert-bg)" strokeWidth="1.6" strokeLinejoin="round" />
-		<path d="M12 9.2v5.2" stroke="#000" strokeWidth="2.2" strokeLinecap="round" />
-		<circle cx="12" cy="17.7" r="1.3" fill="#000" />
+		<path d="M12 2.6 22.8 21.2H1.2Z" fill="var(--color-warn)" stroke="var(--alert-bg)" strokeWidth="1.6" strokeLinejoin="round" />
+		<path d="M12 9.2v5.2" stroke="var(--color-bg)" strokeWidth="2.2" strokeLinecap="round" />
+		<circle cx="12" cy="17.7" r="1.3" fill="var(--color-bg)" />
 	</>,
 	error: <>
 		<circle cx="12" cy="12" r="10.2" fill="#e5484d" stroke="var(--alert-bg)" strokeWidth="1.6" />
@@ -68,7 +68,7 @@ export function AlertIconView({ icon, size = 48 }: { icon: AlertIcon; size?: num
 	);
 }
 
-/** A button of an alert or card: primary (white), danger (red) or secondary (quiet). */
+/** A button of an alert or card: primary (white, or black), danger (red) or secondary (quiet). */
 export function AlertButton({ kind = "secondary", className = "", ...rest }: ComponentProps<"button"> & { kind?: "primary" | "danger" | "secondary" }) {
 	const tone = kind === "primary" ? "btn-primary" : kind === "danger" ? "btn-danger" : "";
 	return <button type="button" {...rest} className={`btn btn-alert ${tone} ${className}`} />;
@@ -107,6 +107,8 @@ export interface DialogProps {
 	open: boolean;
 	/** Esc, or the browser closing it (a second Esc without a click in between). */
 	onCancel: () => void;
+	/** Nothing but its content closes it: Esc does nothing, and a close the browser forces opens it again. */
+	required?: boolean;
 	size?: AlertSize;
 	/** Its accessible name: the title's id, or a label. */
 	labelledBy?: string;
@@ -119,7 +121,7 @@ export interface DialogProps {
 }
 
 /** A native modal <dialog> with the alert surface (see the file's header). */
-export function Dialog({ id, open, onCancel, size = "alert", labelledBy, label, describedBy, onKeyDown, onKeyUp, className = "", children }: DialogProps) {
+export function Dialog({ id, open, onCancel, required, size = "alert", labelledBy, label, describedBy, onKeyDown, onKeyUp, className = "", children }: DialogProps) {
 	const ref = useRef<HTMLDialogElement>(null);
 	const cancel = useRef(onCancel);
 	cancel.current = onCancel;
@@ -131,9 +133,9 @@ export function Dialog({ id, open, onCancel, size = "alert", labelledBy, label, 
 	}, [open]);
 	return (
 		<dialog id={id} ref={ref} aria-labelledby={labelledBy} aria-label={label} aria-describedby={describedBy}
-			onCancel={(e) => { e.preventDefault(); cancel.current(); }}
+			onCancel={(e) => { e.preventDefault(); if (!required) cancel.current(); }}
 			// A close the page did not ask for (the browser's own); a late close event from an earlier close finds it open again.
-			onClose={() => { if (open && !ref.current?.open) cancel.current(); }}
+			onClose={() => { if (!open || ref.current?.open) return; if (required) ref.current?.showModal(); else cancel.current(); }}
 			onKeyDown={(e) => { e.stopPropagation(); onKeyDown?.(e); }}
 			onKeyUp={(e) => { e.stopPropagation(); onKeyUp?.(e); }}
 			className={`alert ${SIZE[size]} ${className}`}>
@@ -158,13 +160,15 @@ export interface AlertProps {
 	untrusted?: boolean;
 	/** y confirms and n cancels too, as in tmux. */
 	yesNo?: boolean;
+	/** Only the two buttons answer: no Esc, and no Enter away from a button. */
+	required?: boolean;
 	size?: AlertSize;
 	onAnswer: (ok: boolean) => void;
 	children?: ReactNode;
 }
 
 /** A question with OK and Cancel in a Dialog (see the file's header); its buttons are `${id}-ok` and `${id}-cancel`. */
-export function Alert({ id, open, seq, icon, title, msg, detail, ok, cancel = "Cancel", danger, untrusted, yesNo, size, onAnswer, children }: AlertProps) {
+export function Alert({ id, open, seq, icon, title, msg, detail, ok, cancel = "Cancel", danger, untrusted, yesNo, required, size, onAnswer, children }: AlertProps) {
 	const okRef = useRef<HTMLButtonElement>(null);
 	const [armed, setArmed] = useState<unknown>(null);
 	// Keys pressed since this question appeared: a Space released that went down before it does not click.
@@ -185,21 +189,21 @@ export function Alert({ id, open, seq, icon, title, msg, detail, ok, cancel = "C
 		if (e.repeat) { if (k === "Enter" || k === " " || k === "y") e.preventDefault(); return; }
 		downs.current.add(k);
 		if (yesNo && (k === "y" || k === "n")) { e.preventDefault(); if (k === "y") confirm(); else onAnswer(false); return; }
-		if (k === "Enter" && !t.closest("button, textarea, input, select, a")) { e.preventDefault(); confirm(); }
+		if (k === "Enter" && !t.closest("button, textarea, input, select, a")) { e.preventDefault(); if (!required) confirm(); }
 		// The focused OK: Enter clicks it natively, so the wait applies there too.
 		else if (k === "Enter" && t === okRef.current && waiting) e.preventDefault();
 	};
 	const keyUp = (e: KeyboardEvent<HTMLDialogElement>) => { if (e.key === " " && !downs.current.has(" ")) e.preventDefault(); };
 	const body = detail || children;
 	return (
-		<Dialog id={id} open={open} onCancel={() => onAnswer(false)} size={size ?? (body ? "wide" : "alert")}
+		<Dialog id={id} open={open} onCancel={() => onAnswer(false)} required={required} size={size ?? (body ? "wide" : "alert")}
 			labelledBy={`${id}-title`} describedBy={msg ? `${id}-msg` : undefined} onKeyDown={key} onKeyUp={keyUp}>
 			{open && (
 				<AlertContent id={id} icon={icon ?? (danger ? "caution" : "mark")} title={title} msg={msg} detail={detail}
 					actions={<>
-						{cancel !== null && <AlertButton id={`${id}-cancel`} title={yesNo ? "Cancel (n, Esc)" : "Cancel (Esc)"} onClick={() => onAnswer(false)}>{cancel}</AlertButton>}
+						{cancel !== null && <AlertButton id={`${id}-cancel`} title={required ? undefined : yesNo ? "Cancel (n, Esc)" : "Cancel (Esc)"} onClick={() => onAnswer(false)}>{cancel}</AlertButton>}
 						<AlertButton id={`${id}-ok`} ref={okRef} kind={danger ? "danger" : "primary"} aria-disabled={waiting || undefined}
-							title={`${ok} (${yesNo ? "y, " : ""}Enter)`} onClick={confirm}>{ok}</AlertButton>
+							title={required ? undefined : `${ok} (${yesNo ? "y, " : ""}Enter)`} onClick={confirm}>{ok}</AlertButton>
 					</>}>
 					{children}
 				</AlertContent>

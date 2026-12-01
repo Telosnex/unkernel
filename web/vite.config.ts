@@ -16,6 +16,9 @@
 // VERCEL is set, unless KW_LOCAL=1; KW_LOCAL=0 never); else the newest
 // GitHub release (KW_KERNEL_RELEASE=<tag>: that one), whose files the page
 // loads from the release mirror (KW_MIRROR); GITHUB_TOKEN for the API.
+// KW_WISP=<url>[,<url>...]: the page's default Wisp servers (__KW_WISP__,
+// src/net.ts) instead of the project's, which refuses other origins; a
+// relative URL (/wisp/) is on the page's own origin.
 //
 // The guest GL renderer (virgl.mjs and virgl.wasm, scripts/kernel.ts; only
 // with the page's GL option are they fetched): the dev server answers
@@ -195,7 +198,8 @@ export default defineConfig({
 			// build resolves them, and __KW_BUILD__ reads the base's banner.
 			name: "unkernel:kernel",
 			async config(_, { command }) {
-				return { define: { __KW_BUILD__: JSON.stringify(await buildInfo(command === "serve")) } };
+				const wisp = (process.env.KW_WISP ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+				return { define: { __KW_BUILD__: JSON.stringify(await buildInfo(command === "serve")), __KW_WISP__: JSON.stringify(wisp) } };
 			},
 			configureServer(server) {
 				// /distros/<name>.erofs with Range support and as they are (erofs

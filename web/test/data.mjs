@@ -26,8 +26,10 @@
 //      the repair on /data the next boot uses the changes again.
 //   2c. ?distro=debian (when the page has the image): its changes live in
 //      /data/distros/debian/, apart from Alpine's, and survive a reload.
-//   3. a second tab while the first is open: it gets an in-memory snapshot
-//      (and says so), with the saved files; its writes are not saved.
+//   3. a second tab while the first is open: the page asks (a required
+//      question); Start without the disk boots it with no data disk (a
+//      tmpfs upper, no /data, and Settings' Storage says why); the first
+//      tab's disk is untouched.
 //   4. export (KW.exportData, a download) and reset (KW.resetData): the
 //      marker is gone; import the exported file (KW.importData): it is back.
 //   5. ?data=0: no data disk.
@@ -161,23 +163,25 @@ try {
 		check("alpine again: its change, not Debian's", r.out.includes(marker) && !r.out.includes(`deb-${marker}`), r.out.replace(/\n/g, " | "));
 	}
 
-	console.log("== 3. a second tab gets an unsaved snapshot");
+	console.log("== 3. a second tab runs without the data disk");
 	const b = await a.newTab("data-tab2");
 	try {
-		await load(b, home);
+		await b.goto(home);
+		const asked = await b.waitFor("document.querySelector('#confirm[open] #confirm-ok')?.textContent", "the second tab's question", 30000);
+		check("second tab: asks first (open in another tab)", asked === "Start without the disk", asked);
+		await b.click("#confirm-ok");
+		await shell(b);
 		info = await diskInfo(b);
-		check("second tab: not persistent, with a notice", info && !info.persistent && /another tab/.test(await b.screen()), info?.notice);
+		check("second tab: no data disk", info === null);
 		const chk = await storageStatus(b);
-		check("second tab: Settings' Storage says so", /In memory only: open in another tab/.test(chk), chk);
-		r = await b.run(`${MOUNT} && cat /mnt/kwdata/marker.txt && echo tab2 | sudo tee /mnt/kwdata/tab2.txt >/dev/null && sync`);
-		check("second tab: sees the saved files (a copy)", r.out.includes(marker), r.out.replace(/\n/g, " | "));
-		r = await b.run("cat /etc/kw-overlay-test");
-		check("second tab: overlay root with the saved changes", r.out.includes(marker), r.out);
+		check("second tab: Settings' Storage says why", /No data disk: open in another tab/.test(chk), chk);
+		r = await b.run(`${BASE}; grep -c ' /data ' /proc/mounts; sudo findfs LABEL=kwdata || echo none`);
+		check("second tab: a tmpfs upper, no /data, no kwdata disk", /^tmpfs$/m.test(r.out) && /^0$/m.test(r.out) && /^none$/m.test(r.out), r.out.replace(/\n/g, " | "));
 	} finally {
 		await b.close();
 	}
 	r = await a.run("ls /mnt/kwdata");
-	check("first tab is unaffected", !r.out.includes("tab2.txt") && r.out.includes("marker.txt"), r.out.replace(/\n/g, " "));
+	check("first tab is unaffected", r.out.includes("marker.txt"), r.out.replace(/\n/g, " "));
 
 	console.log("== 4. export, reset, import");
 	const before = new Set(readdirSync(downloads));

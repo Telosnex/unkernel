@@ -59,14 +59,16 @@ These cut across areas; each area file lists its own invariants.
   check `$KOUT/.config` after changing it.
 - Never use `switch_root` in the guest's init: it empties rootfs, the
   overlay's lower layer (data-disk.md).
-- Never clear the IndexedDB store `kwdisk:kwdata-v1` in code or tests: it
-  is the user's persistent disk (data-disk.md).
+- The user's persistent disk is the OPFS directory `kwdisk/kwdata-v1` in
+  worker mode and the IndexedDB store `kwdisk:kwdata-v1` otherwise: never
+  clear either in code or tests, except the migration removing the blocks
+  of a fenced IndexedDB copy after the user's choice (data-disk.md).
 
 ## Changing things
 
-- **Kernel**: commit on `kw-arm64-user` in `vendor/src/linux-wasm-kernel`,
-  then export so that `kernel/patches/linux/` equals
-  `format-patch -N 7595a62d45e..kw-arm64-user` (kernel.md).
+- **Kernel**: commit on `kw-arm64-user` in `vendor/src/linux-wasm-kernel`
+  (a fixup of the patch it changes), then `kernel/build.sh patches`
+  (kernel.md).
 - **wasm-ld**: commit in `vendor/src/llvm22`, run `kernel/build.sh
   toolchain`, and re-export (toolchain.md).
 - **Guest image**: `kernel/build.sh base` (the base initramfs and the

@@ -22,7 +22,13 @@
 // has), where WebCodecs' VideoEncoder encodes it; its chunk comes back with
 // the picture's notice and becomes the coded buffer (VACodedBufferSegment).
 // Reconstructed surfaces get nothing: the host's encoder keeps its own
-// references.
+// references. An encode input may be a dma-buf the app imports
+// (vaCreateSurfaces with DRM PRIME 2, GStreamer's dmabuf import): its pixels
+// are read from the dma-buf when sent; and where it is a buffer of the
+// guest's camera (kwcam, uapi/linux/kwcam.h) that the app holds, unchanged
+// since the host wrote its frame, the driver names that frame by the id the
+// kernel keeps with the buffer and the host encodes its own copy of it:
+// nothing crosses (va/PROTOCOL.md "enc", src.camera).
 //
 // Threads: one mutex (mu) guards the driver's state; a reader thread reads
 // every frame from the host (replies to requests, picture notices), so
@@ -47,6 +53,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -65,7 +72,7 @@
 
 #define KWVA_EXPORT __attribute__((visibility("default")))
 #define KWVA_PORT 1024
-#define KWVA_VERSION 4
+#define KWVA_VERSION 5
 #define MAX_PROFILES 12
 /* the largest frame either way (va/PROTOCOL.md): a picture's buffers, or a picture read back */
 #define MAX_FRAME (64u << 20)
@@ -507,6 +514,45 @@ struct store {
 };
 #define PIC_BLACK UINT64_MAX
 
+/* ---- imported dma-bufs, and the camera's (uapi/linux/kwcam.h, copied here) ---- */
+
+/* <linux/dma-buf.h> */
+struct kw_dma_buf_sync {
+	uint64_t flags;
+};
+#define KW_DMA_BUF_SYNC_READ (1 << 0)
+#define KW_DMA_BUF_SYNC_START (0 << 2)
+#define KW_DMA_BUF_SYNC_END (1 << 2)
+#define KW_DMA_BUF_IOCTL_SYNC _IOW('b', 0, struct kw_dma_buf_sync)
+
+/* <linux/kwcam.h>: the buffer a dma-buf of the camera is, and the host's id of its frame */
+struct kwcam_frame {
+	int32_t fd;
+	uint32_t index, flags, sequence, pixelformat, width, height, bytesperline, bytesused, reserved[3];
+	uint8_t id[16];
+};
+#define KWCAM_FRAME_DEQUEUED (1u << 0)
+#define KWCAM_FRAME_WRITABLE (1u << 1)
+#define KWCAM_IOC_FRAME _IOWR('V', 192, struct kwcam_frame)
+#define KW_V4L2_PIX_FMT_NV12 0x3231564e /* 'NV12' */
+#define KW_FOURCC(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
+
+/*
+ * A surface made from the app's dma-bufs (DRM PRIME 2): NV12, plane 0 Y,
+ * plane 1 CbCr, each in one of the objects (dup'ed fds, mapped read-only
+ * at the first read). An encode input only: its pixels are read into the
+ * surface's store when sent. cam: a buffer of the camera, laid out as its
+ * stream (one object, pitch bytesperline, CbCr right after Y).
+ */
+struct kw_import {
+	int nobj;
+	int fd[4];
+	size_t size[4];
+	uint8_t *map[4];
+	uint32_t obj[2], offset[2], pitch[2];
+	int cam;
+};
+
 struct kw_surface {
 	int w, h;
 	VAContextID ctx; /* the context of its last picture */
@@ -528,6 +574,7 @@ struct kw_surface {
 	uint64_t guest_pic;
 	uint32_t gen, kept;
 	int enc_busy; /* encodes reading it whose notice has not come (vaSyncSurface waits for them) */
+	struct kw_import *imp; /* made from the app's dma-bufs (an encode input), else NULL */
 };
 
 struct kw_context {
@@ -609,12 +656,15 @@ struct drv {
 	char vendor[256];
 	int failures; /* pictures that failed on the host */
 	int can_export; /* the host fills exported surfaces (hello "export") */
+	int can_put;	/* and takes the guest's pixels of one (hello "put") */
 	int drm_fd, drm_tried; /* our own open of the render node, for exports; -1: none */
 	/* encode (hello "encode"): the profiles the host encodes, the rate control modes of each (VA_RC_*), pictures in flight */
 	VAProfile enc_profiles[MAX_PROFILES];
 	uint32_t enc_rc[MAX_PROFILES];
 	int nenc, enc_failures;
 	struct encp *encs;
+	/* encode inputs that are camera buffers: the host keeps the camera's frames (hello "camera"); the camera device, opened at the first such import (-1: none); KWVA_CAMERA=0 */
+	int can_camera, cam_fd, cam_tried, cam_off, cam_warned;
 	struct table configs, contexts, surfaces, buffers, images;
 };
 
@@ -781,7 +831,7 @@ static void link_send(struct drv *d, struct jb *b, const void *bin, size_t binle
  * reply's binary part is read into dst when it fits there. NULL when the
  * link is gone.
  */
-static struct reply *link_call(struct drv *d, struct jb *b, void *dst, size_t dstcap)
+static struct reply *link_call2(struct drv *d, struct jb *b, const void *bin, size_t binlen, void *dst, size_t dstcap)
 {
 	if (d->dead)
 		return NULL;
@@ -793,7 +843,7 @@ static struct reply *link_call(struct drv *d, struct jb *b, void *dst, size_t ds
 	if (b->n)
 		b->n--;
 	jb_printf(b, ",\"r\":%u}", c.r);
-	link_send(d, b, NULL, 0);
+	link_send(d, b, bin, binlen);
 	while (!c.done && (!d->dead || c.busy))
 		pthread_cond_wait(&d->cv, &d->mu);
 	for (struct call **pp = &d->calls; *pp; pp = &(*pp)->next)
@@ -815,6 +865,11 @@ static struct reply *link_call(struct drv *d, struct jb *b, void *dst, size_t ds
 	rep->binlen = c.binlen;
 	rep->in_place = c.in_place;
 	return rep;
+}
+
+static struct reply *link_call(struct drv *d, struct jb *b, void *dst, size_t dstcap)
+{
+	return link_call2(d, b, NULL, 0, dst, dstcap);
 }
 
 static void surface_free(struct kw_surface *s);
@@ -1098,6 +1153,38 @@ static int guest_valid(const struct kw_surface *s)
 	return s->guest && s->guest_pic == s->pic && s->st.pix;
 }
 
+static int surface_put(struct kw_surface *s);
+
+/*
+ * The guest's pixels of an exported surface to the host, which writes them
+ * into its resources before it answers (va/PROTOCOL.md "put"): what an app
+ * wrote with vaPutImage or a derived image (ffmpeg's and mpv's hwupload)
+ * reaches importers (a compositor sampling the dmabuf after the app's next
+ * commit). mu held, released while it waits. Nothing for a surface not
+ * exported (its pixels stay in the store) or a host without "put".
+ */
+static void surface_push(struct drv *d, VASurfaceID id, struct kw_surface *s)
+{
+	if (!d->can_put || !s->st.xbo[0] || !guest_valid(s) || s->doomed)
+		return;
+	struct jb b = {0};
+	if (s->rgb)
+		jb_printf(&b, "{\"op\":\"put\",\"surface\":%u,\"format\":\"BGRX\",\"width\":%d,\"height\":%d,\"pitch\":%d}", id, s->w, s->h, s->w * 4);
+	else
+		jb_printf(&b, "{\"op\":\"put\",\"surface\":%u,\"format\":\"NV12\",\"width\":%d,\"height\":%d}", id, s->w, s->h);
+	s->users++;
+	struct reply *rep = link_call2(d, &b, s->st.pix, store_size(s), NULL, 0);
+	free(b.p);
+	const char *e = rep ? js_get(rep->json, "err") : NULL;
+	if (e) {
+		char why[300];
+		js_str(e, why, sizeof why);
+		kw_err("the host did not take an exported surface's pixels: %s", why);
+	}
+	reply_free(rep);
+	surface_put(s);
+}
+
 /* end: now + timeout_ns (CLOCK_REALTIME, for pthread_cond_timedwait) */
 static void deadline(struct timespec *end, uint64_t timeout_ns)
 {
@@ -1116,9 +1203,65 @@ static void store_invalidate(struct kw_surface *s)
 	s->st.pic = 0;
 }
 
+static void import_free(struct kw_import *im)
+{
+	if (!im)
+		return;
+	for (int i = 0; i < im->nobj; i++) {
+		if (im->map[i])
+			munmap(im->map[i], im->size[i]);
+		if (im->fd[i] >= 0)
+			close(im->fd[i]);
+	}
+	free(im);
+}
+
+/*
+ * An imported surface's pixels into its store (nv12_layout), as the guest's
+ * content now (a new generation): read from its dma-bufs between
+ * DMA_BUF_IOCTL_SYNC start and end. mu held. 0, or -1 (a dma-buf that
+ * does not map).
+ */
+static int import_refresh(struct kw_surface *s)
+{
+	struct kw_import *im = s->imp;
+	for (int i = 0; i < im->nobj; i++)
+		if (!im->map[i]) {
+			void *m = mmap(NULL, im->size[i], PROT_READ, MAP_SHARED, im->fd[i], 0);
+			if (m == MAP_FAILED) {
+				kw_err("an imported dma-buf does not map (%s): its pictures fail", strerror(errno));
+				return -1;
+			}
+			im->map[i] = m;
+		}
+	if (!store_pixels(s))
+		return -1;
+	uint32_t pitch, uv;
+	size_t size;
+	nv12_layout(s->w, s->h, &pitch, &uv, &size);
+	for (int i = 0; i < im->nobj; i++) {
+		struct kw_dma_buf_sync sy = {KW_DMA_BUF_SYNC_START | KW_DMA_BUF_SYNC_READ};
+		ioctl(im->fd[i], KW_DMA_BUF_IOCTL_SYNC, &sy);
+	}
+	const uint8_t *y = im->map[im->obj[0]] + im->offset[0], *c = im->map[im->obj[1]] + im->offset[1];
+	for (int r = 0; r < s->h; r++)
+		memcpy(s->st.pix + (size_t)r * pitch, y + (size_t)r * im->pitch[0], (size_t)s->w);
+	size_t cw = ((size_t)s->w + 1) & ~(size_t)1;
+	for (int r = 0; r < (s->h + 1) / 2; r++)
+		memcpy(s->st.pix + uv + (size_t)r * pitch, c + (size_t)r * im->pitch[1], cw);
+	for (int i = 0; i < im->nobj; i++) {
+		struct kw_dma_buf_sync sy = {KW_DMA_BUF_SYNC_END | KW_DMA_BUF_SYNC_READ};
+		ioctl(im->fd[i], KW_DMA_BUF_IOCTL_SYNC, &sy);
+	}
+	s->pic = 0;
+	surface_written(s);
+	return 0;
+}
+
 static void surface_free(struct kw_surface *s)
 {
 	store_free(s);
+	import_free(s->imp);
 	free(s);
 }
 
@@ -1375,6 +1518,8 @@ static VAStatus kw_Terminate(VADriverContextP ctx)
 	TAB_EACH(&d->images, i) free(d->images.s[i].o);
 	if (d->drm_fd >= 0)
 		close(d->drm_fd);
+	if (d->cam_fd >= 0)
+		close(d->cam_fd);
 	struct table *ts[] = {&d->configs, &d->contexts, &d->surfaces, &d->buffers, &d->images};
 	for (int t = 0; t < 5; t++)
 		free(ts[t]->s);
@@ -1587,6 +1732,131 @@ static VAStatus kw_QueryConfigAttributes(VADriverContextP ctx, VAConfigID id, VA
 	return c ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_INVALID_CONFIG;
 }
 
+/*
+ * The camera device (the V4L2 node whose name is "kwcam"), opened once by
+ * the driver for KWCAM_IOC_FRAME, which answers on any open of it; -1 when
+ * there is none. mu held.
+ */
+static int cam_open(struct drv *d)
+{
+	if (d->cam_tried)
+		return d->cam_fd;
+	d->cam_tried = 1;
+	d->cam_fd = -1;
+	for (int i = 0; i < 64 && d->cam_fd < 0; i++) {
+		char path[64], name[32] = "";
+		snprintf(path, sizeof path, "/sys/class/video4linux/video%d/name", i);
+		int f = open(path, O_RDONLY | O_CLOEXEC);
+		if (f < 0)
+			continue;
+		ssize_t n = read(f, name, sizeof name - 1);
+		close(f);
+		if (n <= 0 || strncmp(name, "kwcam\n", 6))
+			continue;
+		snprintf(path, sizeof path, "/dev/video%d", i);
+		d->cam_fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (d->cam_fd < 0)
+			kw_log("cannot open %s: %s; camera buffers are sent as pixels", path, strerror(errno));
+	}
+	return d->cam_fd;
+}
+
+/*
+ * Whether an imported surface's camera frame can be named to the host now
+ * (fills fr; else why not, a short word for the host's counters). mu held.
+ */
+static int cam_frame(struct drv *d, struct kw_surface *s, struct kwcam_frame *fr, const char **why)
+{
+	struct kw_import *im = s->imp;
+	*why = "off";
+	if (d->cam_off || !d->can_camera || cam_open(d) < 0)
+		return 0;
+	memset(fr, 0, sizeof *fr);
+	fr->fd = im->fd[im->obj[0]];
+	if (ioctl(d->cam_fd, KWCAM_IOC_FRAME, fr) < 0) {
+		*why = "query";
+		return 0;
+	}
+	int zero = 1;
+	for (int i = 0; i < 16; i++)
+		zero &= !fr->id[i];
+	if (!(fr->flags & KWCAM_FRAME_DEQUEUED))
+		*why = "not dequeued"; /* queued again: the camera may be writing it */
+	else if (fr->flags & KWCAM_FRAME_WRITABLE)
+		*why = "writable"; /* mapped writable: a program may have changed it */
+	else if (zero)
+		*why = "no id"; /* black, or the host kept none */
+	else if (fr->pixelformat != KW_V4L2_PIX_FMT_NV12 || fr->width != (uint32_t)s->w || fr->height != (uint32_t)s->h ||
+		 fr->bytesperline != im->pitch[0] || im->offset[1] != fr->bytesperline * fr->height)
+		*why = "layout";
+	else
+		return 1;
+	return 0;
+}
+
+/*
+ * vaCreateSurfaces with VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2: one NV12
+ * surface of the app's dma-bufs (one layer of two planes, or two of one),
+ * LINEAR. The fds are dup'ed; nothing is read until an encode needs it.
+ * mu held.
+ */
+static VAStatus import_make(struct drv *d, int w, int h, const VADRMPRIMESurfaceDescriptor *desc, struct kw_import **out)
+{
+	if (desc->fourcc != VA_FOURCC_NV12 || desc->num_objects < 1 || desc->num_objects > 4 || desc->num_layers < 1 || desc->num_layers > 2)
+		return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
+	uint32_t obj[2], off[2], pitch[2];
+	int np = 0;
+	for (uint32_t l = 0; l < desc->num_layers; l++) {
+		const uint32_t want = desc->num_layers == 1 ? KW_FOURCC('N', 'V', '1', '2') : l ? KW_FOURCC('G', 'R', '8', '8') : KW_FOURCC('R', '8', ' ', ' ');
+		if (desc->layers[l].drm_format != want || desc->layers[l].num_planes != (desc->num_layers == 1 ? 2u : 1u))
+			return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
+		for (uint32_t p = 0; p < desc->layers[l].num_planes; p++, np++) {
+			obj[np] = desc->layers[l].object_index[p];
+			off[np] = desc->layers[l].offset[p];
+			pitch[np] = desc->layers[l].pitch[p];
+		}
+	}
+	struct kw_import *im = calloc(1, sizeof *im);
+	if (!im)
+		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+	for (int i = 0; i < 4; i++)
+		im->fd[i] = -1;
+	VAStatus st = VA_STATUS_SUCCESS;
+	for (uint32_t i = 0; i < desc->num_objects && st == VA_STATUS_SUCCESS; i++) {
+		uint64_t mod = desc->objects[i].drm_format_modifier;
+		off_t end = lseek(desc->objects[i].fd, 0, SEEK_END);
+		if (mod != 0 && mod != 0x00ffffffffffffffull) /* LINEAR, or INVALID (taken as linear) */
+			st = VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
+		else if (end <= 0 || (im->fd[i] = fcntl(desc->objects[i].fd, F_DUPFD_CLOEXEC, 3)) < 0)
+			st = VA_STATUS_ERROR_INVALID_PARAMETER;
+		else
+			im->size[i] = (size_t)end;
+		im->nobj = (int)i + 1;
+	}
+	/* each plane within its object */
+	for (int p = 0; p < 2 && st == VA_STATUS_SUCCESS; p++) {
+		uint64_t rows = p ? (uint64_t)(h + 1) / 2 : (uint64_t)h, rowb = p ? (uint64_t)((w + 1) & ~1) : (uint64_t)w;
+		if (obj[p] >= desc->num_objects || pitch[p] < rowb || pitch[p] > MAX_FRAME ||
+		    (uint64_t)off[p] + (rows - 1) * pitch[p] + rowb > im->size[obj[p]])
+			st = VA_STATUS_ERROR_INVALID_PARAMETER;
+		im->obj[p] = obj[p];
+		im->offset[p] = off[p];
+		im->pitch[p] = pitch[p];
+	}
+	if (st != VA_STATUS_SUCCESS) {
+		import_free(im);
+		return st;
+	}
+	/* the camera's: KWCAM_IOC_FRAME knows its dma-buf (and it is laid out as the camera's stream); whether its frames are named is decided per picture */
+	struct kwcam_frame fr = {.fd = im->fd[obj[0]]};
+	if (cam_open(d) >= 0 && ioctl(d->cam_fd, KWCAM_IOC_FRAME, &fr) == 0) {
+		im->cam = obj[0] == obj[1] && off[0] == 0 && pitch[0] == pitch[1];
+		kw_log("an imported dma-buf is camera buffer %u%s", fr.index, im->cam ? "" : " in another layout: its pixels are sent");
+	}
+	*out = im;
+	return VA_STATUS_SUCCESS;
+}
+
 static VAStatus kw_CreateSurfaces2(VADriverContextP ctx, unsigned int format, unsigned int width, unsigned int height,
 				   VASurfaceID *surfaces, unsigned int num, VASurfaceAttrib *attribs, unsigned int nattribs)
 {
@@ -1597,23 +1867,46 @@ static VAStatus kw_CreateSurfaces2(VADriverContextP ctx, unsigned int format, un
 		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 	if (!width || !height || width > (unsigned)d->max_w || height > (unsigned)d->max_h)
 		return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
+	const VADRMPRIMESurfaceDescriptor *desc = NULL;
+	int prime = 0;
 	for (unsigned i = 0; i < nattribs; i++) {
 		if (attribs[i].type == VASurfaceAttribPixelFormat && (attribs[i].flags & VA_SURFACE_ATTRIB_SETTABLE) &&
 		    attribs[i].value.value.i != (rgb ? VA_FOURCC_BGRX : VA_FOURCC_NV12))
 			return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
-		if (attribs[i].type == VASurfaceAttribMemoryType && (attribs[i].flags & VA_SURFACE_ATTRIB_SETTABLE) &&
-		    !(attribs[i].value.value.i & VA_SURFACE_ATTRIB_MEM_TYPE_VA))
-			return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+		if (attribs[i].type == VASurfaceAttribMemoryType && (attribs[i].flags & VA_SURFACE_ATTRIB_SETTABLE)) {
+			if (attribs[i].value.value.i == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)
+				prime = 1;
+			else if (!(attribs[i].value.value.i & VA_SURFACE_ATTRIB_MEM_TYPE_VA))
+				return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+		}
+		if (attribs[i].type == VASurfaceAttribExternalBufferDescriptor && (attribs[i].flags & VA_SURFACE_ATTRIB_SETTABLE) &&
+		    attribs[i].value.type == VAGenericValueTypePointer)
+			desc = attribs[i].value.value.p;
 	}
+	/* the app's dma-bufs: one NV12 surface (an encode input) */
+	if (prime && (!desc || num != 1 || rgb))
+		return rgb ? VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT : VA_STATUS_ERROR_INVALID_PARAMETER;
 	LOCK(d);
+	struct kw_import *imp = NULL;
+	if (prime) {
+		VAStatus st = import_make(d, (int)width, (int)height, desc, &imp);
+		if (st != VA_STATUS_SUCCESS) {
+			UNLOCK(d);
+			return st;
+		}
+	}
 	for (unsigned i = 0; i < num; i++) {
 		struct kw_surface *s = calloc(1, sizeof *s);
 		if (s) {
 			s->w = width;
 			s->h = height;
 			s->rgb = rgb;
-		}
+			s->imp = imp;
+		} else
+			import_free(imp);
 		if (!s || !(surfaces[i] = tab_add(&d->surfaces, s))) {
+			if (s)
+				import_free(s->imp);
 			free(s);
 			for (unsigned j = 0; j < i; j++) {
 				surface_free(tab_get(&d->surfaces, surfaces[j]));
@@ -1907,9 +2200,12 @@ static VAStatus kw_UnmapBuffer(VADriverContextP ctx, VABufferID id)
 	if (b && b->wmap) {
 		/* a derived image mapped for writing: what the app wrote is the surface's content now (an encode's input) */
 		b->wmap = 0;
-		struct kw_surface *s = b->detached ? NULL : tab_get(&d->surfaces, b->surface);
-		if (s && s->st.pix)
+		VASurfaceID sid = b->surface;
+		struct kw_surface *s = b->detached ? NULL : tab_get(&d->surfaces, sid);
+		if (s && s->st.pix) {
 			surface_written(s);
+			surface_push(d, sid, s);
+		}
 	}
 	UNLOCK(d);
 	return b ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_INVALID_BUFFER;
@@ -1937,6 +2233,9 @@ static VAStatus kw_BeginPicture(VADriverContextP ctx, VAContextID context, VASur
 	struct kw_context *k = tab_get(&d->contexts, context);
 	struct kw_surface *s = tab_get(&d->surfaces, target);
 	VAStatus st = !k ? VA_STATUS_ERROR_INVALID_CONTEXT : !s ? VA_STATUS_ERROR_INVALID_SURFACE : VA_STATUS_SUCCESS;
+	/* the app's dma-bufs are encode inputs only: nothing on the host writes them */
+	if (st == VA_STATUS_SUCCESS && s->imp && !k->enc)
+		st = VA_STATUS_ERROR_INVALID_SURFACE;
 	if (st == VA_STATUS_SUCCESS) {
 		k->target = target;
 		k->n = 0;
@@ -2038,6 +2337,84 @@ static VAStatus kw_RenderPicture(VADriverContextP ctx, VAContextID context, VABu
  * parameters name (vaSyncBuffer, vaMapBuffer; vaSyncSurface of the input).
  * mu held.
  */
+/*
+ * An encode of an imported surface (enc_end, which has made the picture's
+ * id and the request up to "src"): a camera buffer the app holds unchanged
+ * goes as its frame's id (a request: the host says whether it has that
+ * frame), else, or when the host has it no more, as its pixels read from
+ * the dma-buf now, with why (the host counts them). mu held, released while
+ * it waits; the surface stays (a user) until the bytes are out.
+ */
+static VAStatus enc_imported(struct drv *d, VAContextID context, struct kw_context *k, struct kw_surface *s, struct jb *b, uint64_t pic,
+			     VABufferID cid, struct kw_buffer *cb, struct encp *e)
+{
+	VASurfaceID sid = k->target;
+	struct kwcam_frame fr;
+	const char *why = NULL;
+	int cam = s->imp->cam && cam_frame(d, s, &fr, &why);
+	free(cb->chunk);
+	cb->chunk = NULL;
+	cb->chunk_len = 0;
+	cb->pic = pic;
+	cb->cstate = PIC_PENDING;
+	e->pic = pic;
+	e->surface = sid;
+	e->coded = cid;
+	e->next = d->encs;
+	d->encs = e;
+	s->enc_busy++;
+	k->target = VA_INVALID_ID;
+	uint8_t *data = k->data;
+	size_t n = k->n, cap = k->cap;
+	k->data = NULL;
+	k->n = k->cap = 0;
+	s->users++;
+	int sent = 0;
+	if (cam) {
+		struct jb c = {0};
+		char id[33];
+		for (int i = 0; i < 16; i++)
+			snprintf(id + 2 * i, 3, "%02x", fr.id[i]);
+		jb_printf(&c, "%s{\"camera\":{\"id\":\"%s\",\"width\":%d,\"height\":%d,\"seq\":%u}}}", b->p, id, s->w, s->h, fr.sequence);
+		struct reply *rep = link_call2(d, &c, data, n, NULL, 0);
+		free(c.p);
+		const char *err = rep ? js_get(rep->json, "err") : NULL;
+		sent = rep && !err;
+		if (err && !d->cam_warned++) {
+			char w[120];
+			js_str(err, w, sizeof w);
+			kw_log("the host has no camera frame for a camera buffer (%s): its pixels are sent", w);
+		}
+		reply_free(rep);
+		why = "host";
+	}
+	if (!sent && !d->dead) {
+		uint32_t pitch, uv;
+		size_t pxlen;
+		nv12_layout(s->w, s->h, &pitch, &uv, &pxlen);
+		if (s->doomed || import_refresh(s) < 0) {
+			/* destroyed meanwhile, or unreadable: the picture fails here (the host never had it) */
+			char note[96];
+			snprintf(note, sizeof note, "{\"ev\":\"coded\",\"pic\":%llu,\"err\":\"its input could not be read\"}", (unsigned long long)pic);
+			free(on_coded(d, note, NULL, 0));
+			pthread_cond_broadcast(&d->cv);
+		} else {
+			/* (generation 0: the host keeps no copy; the dma-buf changes without the driver knowing) */
+			jb_printf(b, "{\"pixels\":{\"gen\":0,\"width\":%d,\"height\":%d,\"pitch\":%u}%s%s%s}}", s->w, s->h, pitch,
+				  why ? ",\"why\":\"" : "", why ? why : "", why ? "\"" : "");
+			link_send2(d, b, data, n, s->st.pix, pxlen);
+		}
+	}
+	surface_put(s);
+	k = tab_get(&d->contexts, context);
+	if (k && !k->data) {
+		k->data = data;
+		k->cap = cap;
+	} else
+		free(data);
+	return d->dead ? VA_STATUS_ERROR_OPERATION_FAILED : VA_STATUS_SUCCESS;
+}
+
 static VAStatus enc_end(struct drv *d, VAContextID context, struct kw_context *k, struct kw_surface *s)
 {
 	VASurfaceID sid = k->target;
@@ -2063,6 +2440,11 @@ static VAStatus enc_end(struct drv *d, VAContextID context, struct kw_context *k
 	struct jb b = {0};
 	jb_printf(&b, "{\"op\":\"enc\",\"ctx\":%u,\"surface\":%u,\"pic\":%llu,\"profile\":\"%s\",\"bufs\":[%s],\"src\":", context, sid,
 		  (unsigned long long)pic, k->codec->name, k->bufs.p ? k->bufs.p : "");
+	if (s->imp) {
+		VAStatus st = enc_imported(d, context, k, s, &b, pic, cid, cb, e);
+		free(b.p);
+		return st;
+	}
 	/* a decoded picture read back already: those pixels are the guest's copy now (the host gave its own up at the readback) */
 	if (!guest_valid(s) && s->pic && s->st.pix && s->st.pic == s->pic)
 		surface_written(s);
@@ -2133,9 +2515,10 @@ static VAStatus kw_EndPicture(VADriverContextP ctx, VAContextID context)
 		 * copy of the input's picture when that completes (va/PROTOCOL.md "vpp").
 		 */
 		struct kw_surface *in = k->have_pic ? tab_get(&d->surfaces, k->vpp_src) : NULL;
-		if (!in || !s->rgb) {
+		if (!in || !s->rgb || in->imp) {
 			UNLOCK(d);
-			return !in ? VA_STATUS_ERROR_INVALID_SURFACE : VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+			/* (the app's dma-bufs as an input: not done, the host has no picture of them) */
+			return !in || in->imp ? VA_STATUS_ERROR_INVALID_SURFACE : VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 		}
 		uint64_t pic = ++d->next_pic;
 		struct jb b = {0};
@@ -2382,9 +2765,10 @@ static VAStatus kw_DeriveImage(VADriverContextP ctx, VASurfaceID surface, VAImag
 	struct drv *d = DRV(ctx);
 	LOCK(d);
 	struct kw_surface *s = tab_get(&d->surfaces, surface);
-	if (!s) {
+	if (!s || s->imp) {
 		UNLOCK(d);
-		return VA_STATUS_ERROR_INVALID_SURFACE;
+		/* the app's dma-bufs: vaGetImage reads them (no derived image of memory the driver does not hold) */
+		return !s ? VA_STATUS_ERROR_INVALID_SURFACE : VA_STATUS_ERROR_OPERATION_FAILED;
 	}
 	struct kw_image *im = calloc(1, sizeof *im);
 	struct kw_buffer *b = calloc(1, sizeof *b);
@@ -2452,6 +2836,8 @@ static VAStatus kw_GetImage(VADriverContextP ctx, VASurfaceID surface, int x, in
 	if (st == VA_STATUS_SUCCESS && (x < 0 || y < 0 || (uint64_t)x + width > (unsigned)s->w || (uint64_t)y + height > (unsigned)s->h ||
 					 width > im->image.width || height > im->image.height))
 		st = VA_STATUS_ERROR_INVALID_PARAMETER;
+	if (st == VA_STATUS_SUCCESS && s->imp && import_refresh(s) < 0)
+		st = VA_STATUS_ERROR_OPERATION_FAILED; /* the app's dma-bufs: read now */
 	if (st == VA_STATUS_SUCCESS && b->surface == surface)
 		st = store_fetch(d, surface, s); /* its own derived image: already the surface's pixels */
 	else if (st == VA_STATUS_SUCCESS && b->surface != VA_INVALID_ID)
@@ -2506,6 +2892,8 @@ static VAStatus kw_PutImage(VADriverContextP ctx, VASurfaceID surface, VAImageID
 	struct kw_buffer *b = im ? tab_get(&d->buffers, im->image.buf) : NULL;
 	VAStatus st = !s ? VA_STATUS_ERROR_INVALID_SURFACE : !b || b->detached ? VA_STATUS_ERROR_INVALID_IMAGE
 		: s->rgb != (im->image.format.fourcc == VA_FOURCC_BGRX) ? VA_STATUS_ERROR_INVALID_IMAGE_FORMAT : VA_STATUS_SUCCESS;
+	if (st == VA_STATUS_SUCCESS && s->imp)
+		st = VA_STATUS_ERROR_OPERATION_FAILED; /* the app's dma-bufs: the driver does not write them */
 	if (st == VA_STATUS_SUCCESS && (sw != dw || sh != dh))
 		st = VA_STATUS_ERROR_UNIMPLEMENTED; /* no scaling */
 	if (st == VA_STATUS_SUCCESS && (sx < 0 || sy < 0 || dx < 0 || dy < 0 || (uint64_t)sx + sw > im->image.width || (uint64_t)sy + sh > im->image.height ||
@@ -2515,8 +2903,10 @@ static VAStatus kw_PutImage(VADriverContextP ctx, VASurfaceID surface, VAImageID
 		st = VA_STATUS_ERROR_INVALID_IMAGE;
 	if (st != VA_STATUS_SUCCESS || b->surface == surface) {
 		/* its own derived image: already the surface's pixels */
-		if (st == VA_STATUS_SUCCESS && s->st.pix)
+		if (st == VA_STATUS_SUCCESS && s->st.pix) {
 			surface_written(s);
+			surface_push(d, surface, s);
+		}
 		UNLOCK(d);
 		return st;
 	}
@@ -2557,6 +2947,7 @@ static VAStatus kw_PutImage(VADriverContextP ctx, VASurfaceID surface, VAImageID
 			memcpy(s->st.pix + uv + (size_t)(dy / 2 + r) * pitch + dx2, b->data + im->image.offsets[1] + (size_t)(sy / 2 + r) * im->image.pitches[1] + sx2, cw);
 	}
 	surface_written(s);
+	surface_push(d, surface, s);
 	UNLOCK(d);
 	return VA_STATUS_SUCCESS;
 }
@@ -2650,11 +3041,11 @@ static int export_ok(struct drv *d, VADriverContextP ctx);
 static VAStatus kw_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID config, VASurfaceAttrib *list, unsigned int *num)
 {
 	struct drv *d = DRV(ctx);
-	VASurfaceAttrib a[8];
+	VASurfaceAttrib a[10];
 	unsigned n = 0;
 	LOCK(d);
 	struct kw_config *cfg = tab_get(&d->configs, config);
-	int ok = cfg != NULL, vpp = cfg && !cfg->codec;
+	int ok = cfg != NULL, vpp = cfg && !cfg->codec, enc = cfg && cfg->enc;
 	UNLOCK(d);
 	if (!ok)
 		return VA_STATUS_ERROR_INVALID_CONFIG;
@@ -2674,12 +3065,23 @@ static VAStatus kw_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID confi
 	ATTR(VASurfaceAttribMinHeight, VA_SURFACE_ATTRIB_GETTABLE, 16);
 	ATTR(VASurfaceAttribMaxWidth, VA_SURFACE_ATTRIB_GETTABLE, d->max_w);
 	ATTR(VASurfaceAttribMaxHeight, VA_SURFACE_ATTRIB_GETTABLE, d->max_h);
-	/* DRM_PRIME_2: what vaExportSurfaceHandle gives (GStreamer offers memory:DMABuf only then); surfaces are made as VA memory */
+	/*
+	 * DRM_PRIME_2: what vaExportSurfaceHandle gives (GStreamer offers
+	 * memory:DMABuf only then), and for an encode config what vaCreateSurfaces
+	 * imports (the app's dma-bufs as inputs); other surfaces are made as VA memory
+	 */
 	LOCK(d);
 	int ex = export_ok(d, ctx);
 	UNLOCK(d);
 	ATTR(VASurfaceAttribMemoryType, VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
-	     VA_SURFACE_ATTRIB_MEM_TYPE_VA | (ex ? VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 : 0));
+	     VA_SURFACE_ATTRIB_MEM_TYPE_VA | (ex || enc ? VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 : 0));
+	if (enc) {
+		a[n].type = VASurfaceAttribExternalBufferDescriptor;
+		a[n].flags = VA_SURFACE_ATTRIB_SETTABLE;
+		a[n].value.type = VAGenericValueTypePointer;
+		a[n].value.value.p = NULL;
+		n++;
+	}
 #undef ATTR
 	if (!list) {
 		*num = n;
@@ -2807,7 +3209,7 @@ static VAStatus kw_ExportSurfaceHandle(VADriverContextP ctx, VASurfaceID id, uin
 		return VA_STATUS_ERROR_UNIMPLEMENTED;
 	}
 	struct kw_surface *s = tab_get(&d->surfaces, id);
-	if (!s) {
+	if (!s || s->imp) {
 		UNLOCK(d);
 		return VA_STATUS_ERROR_INVALID_SURFACE;
 	}
@@ -2868,6 +3270,9 @@ static VAStatus kw_ExportSurfaceHandle(VADriverContextP ctx, VASurfaceID id, uin
 			st = VA_STATUS_ERROR_OPERATION_FAILED;
 		}
 		reply_free(rep);
+		/* the guest's pixels (written before the export): over the black the host gave it */
+		if (st == VA_STATUS_SUCCESS)
+			surface_push(d, id, s);
 	}
 	int fds[2] = {-1, -1};
 	for (int i = 0; i < nobj && st == VA_STATUS_SUCCESS && !s->doomed; i++) {
@@ -3010,6 +3415,10 @@ static int hello(struct drv *d)
 		d->max_h = 1088;
 	const char *ex = js_get(rep->json, "export");
 	d->can_export = ex && !strncmp(ex, "true", 4);
+	const char *pu = js_get(rep->json, "put");
+	d->can_put = d->can_export && pu && !strncmp(pu, "true", 4);
+	const char *cm = js_get(rep->json, "camera");
+	d->can_camera = cm && !strncmp(cm, "true", 4);
 	const char *p = js_get(rep->json, "profiles");
 	if (p && *p == '[') {
 		for (p++;;) {
@@ -3048,7 +3457,8 @@ static int hello(struct drv *d)
 			d->enc_rc[d->nenc++] = rc;
 		}
 	}
-	kw_log("host: %s, %d profile(s), %d to encode, up to %dx%d%s", d->vendor, d->nprofiles, d->nenc, d->max_w, d->max_h, d->can_export ? ", export" : "");
+	kw_log("host: %s, %d profile(s), %d to encode, up to %dx%d%s%s", d->vendor, d->nprofiles, d->nenc, d->max_w, d->max_h, d->can_export ? ", export" : "",
+	       d->can_camera ? ", camera frames" : "");
 	reply_free(rep);
 	return 0;
 }
@@ -3069,6 +3479,8 @@ VAStatus KW_DRIVER_INIT(VADriverContextP ctx)
 	pthread_cond_init(&d->cv, NULL);
 	d->next_r = 1;
 	d->drm_fd = -1;
+	d->cam_fd = -1;
+	d->cam_off = getenv("KWVA_CAMERA") && !strcmp(getenv("KWVA_CAMERA"), "0");
 	d->configs.kind = 1;
 	d->contexts.kind = 2;
 	d->surfaces.kind = 3;

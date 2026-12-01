@@ -159,7 +159,9 @@ async function attachTarget(target, name, { shots } = {}) {
 				if (v) return v;
 				await sleep(200);
 			}
-			throw new Error(`timeout waiting for ${what}\n  state: ${await evaluate("document.getElementById('app')?.dataset.state")}\n  screen:\n${await page.screen()}`);
+			// A question the page waits on (ui.ask(): a required one, e.g. the data disk open in another tab, takes only its buttons).
+			const asked = await evaluate("document.querySelector('dialog[open]')?.innerText ?? ''").catch(() => "");
+			throw new Error(`timeout waiting for ${what}\n  state: ${await evaluate("document.getElementById('app')?.dataset.state")}${asked ? `\n  open dialog: ${asked.replace(/\s+/g, " ")}` : ""}\n  screen:\n${await page.screen()}`);
 		},
 		screen: () => evaluate("globalThis.KW?.screenText ? KW.screenText().replace(/\\n+$/, '') : (document.body?.innerText ?? '')"),
 		state: () => evaluate("document.getElementById('app').dataset.state"),

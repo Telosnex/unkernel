@@ -339,9 +339,9 @@ function guest() {
 			});
 		}
 	};
-	const call = async (msg: object) => {
+	const call = async (msg: object, bin?: Uint8Array) => {
 		const id = ++r;
-		send({ ...msg, r: id });
+		send({ ...msg, r: id }, bin);
 		return next((x) => x.json.r === id);
 	};
 	/** a picture as the driver sends it: picture parameters, slice parameters (one slice: all of it), the slice data */
@@ -370,7 +370,7 @@ async function withHost(opts: FakeOpts, fn: (g: ReturnType<typeof guest>, fake: 
 	const h = startVa(prepareVa(true, true, (m) => logs.push(m)), g.vsock, (m) => logs.push(m), gpu)!;
 	try {
 		g.connect();
-		const hello = await g.call({ op: "hello", version: 4 });
+		const hello = await g.call({ op: "hello", version: 5 });
 		assert.deepEqual(hello.json.profiles, opts.avc ? ["vp9.0", "h264.cb", "h264.main", "h264.high"] : ["vp9.0"]);
 		assert.equal(hello.json.export, !!gpu, "export offered with a GPU only");
 		assert.deepEqual((await g.call({ op: "ctx", id: 7, profile, width: 4, height: 2 })).json, { r: 2 });
@@ -395,9 +395,9 @@ test("VaHost: lazy probe, hello, a picture ready by notice and read back on get,
 		assert.equal(g.port(), VA_PORT);
 		assert.equal(host.status.state, "idle", "nothing asked before the first connection");
 		g.connect();
-		assert.match((await g.call({ op: "hello", version: 3 })).json.err, /protocol version 4/);
-		const hello = await g.call({ op: "hello", version: 4 });
-		assert.deepEqual([hello.json.version, hello.json.profiles, hello.json.maxWidth], [4, ["vp9.0"], 4096]);
+		assert.match((await g.call({ op: "hello", version: 4 })).json.err, /protocol version 5/);
+		const hello = await g.call({ op: "hello", version: 5 });
+		assert.deepEqual([hello.json.version, hello.json.profiles, hello.json.maxWidth], [5, ["vp9.0"], 4096]);
 		assert.equal(host.status.state, "ready");
 		assert.match((await g.call({ op: "ctx", id: 7, profile: "h264.high", width: 4, height: 2 })).json.err, /not offered/);
 		assert.deepEqual((await g.call({ op: "ctx", id: 7, profile: "vp9.0", width: 4, height: 2 })).json, { r: 4 });
@@ -663,6 +663,38 @@ test("VaHost: vpp: a BGRX surface gets its input picture converted (BT.709 limit
 		g.send({ op: "vpp", surface: 6, pic: 902, src: 9, srcPic: 999, matrix: "bt601" });
 		assert.equal((await g.notice(902)).json.ev, "error");
 		assert.equal(host.stats.readbacks, 2, "the BGRX one and the NV12 surface's, above");
+	}, "vp9.0", f.gpu);
+});
+
+test("VaHost: put: the guest's pixels of an exported surface (hwupload) into its resources before the reply; refused for a surface not exported or not as exported", async () => {
+	const f = fakeGpu({ 50: [2, 2, 4], 11: [4, 2, 1], 12: [2, 1, 2] });
+	await withHost({}, async (g, _fake, host) => {
+		const hello = await g.call({ op: "hello", version: 5 });
+		assert.equal(hello.json.put, true, "offered with export");
+		await g.call({ op: "export", surface: 5, pic: 0, width: 2, height: 2, format: "BGRX", res: [50] });
+		assert.deepEqual([...f.tex.get(50)!.subarray(0, 4)], [0, 0, 0, 255], "black at the export");
+		// BGRX rows of a pitch longer than the row (the driver's is width * 4; any is taken)
+		const bgrx = new Uint8Array([1, 2, 3, 0, 4, 5, 6, 0, 99, 99, 7, 8, 9, 0, 10, 11, 12, 0]);
+		const put = (await g.call({ op: "put", surface: 5, format: "BGRX", width: 2, height: 2, pitch: 10 }, bgrx)).json;
+		assert.deepEqual(Object.keys(put), ["r"], "{} once written");
+		assert.deepEqual([...f.tex.get(50)!], [1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 10, 11, 12, 0], "the guest's bytes as they are (the resource keeps BGRX in that order)");
+		// NV12 in nv12Layout (pitch 64)
+		await g.call({ op: "export", surface: 1, pic: 0, width: 4, height: 2, res: [11, 12] });
+		const nv = new Uint8Array(64 * 3);
+		nv.fill(40, 0, 4);
+		nv.fill(41, 64, 68);
+		nv.set([100, 200, 101, 201], 128);
+		assert.equal((await g.call({ op: "put", surface: 1, format: "NV12", width: 4, height: 2 }, nv)).json.err, undefined);
+		assert.deepEqual([...f.tex.get(11)!], [40, 40, 40, 40, 41, 41, 41, 41]);
+		assert.deepEqual([...f.tex.get(12)!], [100, 200, 101, 201]);
+		assert.deepEqual([host.stats.puts, host.stats.putBytes], [2, bgrx.length + nv.length]);
+		// refusals: not exported, another size or format than the export, short pixels
+		assert.match((await g.call({ op: "put", surface: 9, format: "BGRX", width: 2, height: 2, pitch: 8 }, bgrx)).json.err, /not exported/);
+		assert.match((await g.call({ op: "put", surface: 5, format: "BGRX", width: 4, height: 2, pitch: 16 }, new Uint8Array(32))).json.err, /not the surface as exported/);
+		assert.match((await g.call({ op: "put", surface: 5, format: "NV12", width: 2, height: 2 }, nv)).json.err, /not the surface as exported/);
+		assert.match((await g.call({ op: "put", surface: 5, format: "BGRX", width: 2, height: 2, pitch: 8 }, new Uint8Array(8))).json.err, /bad BGRX layout/);
+		assert.match((await g.call({ op: "put", surface: 1, format: "NV12", width: 4, height: 2 }, new Uint8Array(64))).json.err, /short NV12/);
+		assert.equal(host.stats.puts, 2);
 	}, "vp9.0", f.gpu);
 });
 

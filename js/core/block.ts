@@ -16,6 +16,9 @@
 //
 // Backends (all share one interface, BlockDevice):
 //   * FileDisk (node/disk.ts): a disk image file, pread/pwrite (Node).
+//   * OpfsDisk (opfs-disk.ts): a disk in a directory of extent files with
+//     synchronous handles (OPFS in a dedicated worker, web/opfs.ts), no
+//     write cache, as FileDisk.
 //   * CowDisk: copy-on-write overlay (4 KiB blocks) over a read-only base.
 //     Without a store the overlay lives in memory. With a store (IdbStore
 //     in web/disk.ts keeps it in IndexedDB) it is persisted and loaded
@@ -83,7 +86,7 @@ export interface BlockDevice {
 	writeZeroes?(off: number, len: number): MaybePromise<unknown>;
 	/**
 	 * Flushes reach storage that outlives the host process or page (a file,
-	 * IndexedDB). Kernel.requestSync() waits only for such disks, which must
+	 * IndexedDB, OPFS). Kernel.requestSync() waits only for such disks, which must
 	 * also provide flushSeq and whenFlushed.
 	 */
 	readonly persistent?: boolean;
@@ -989,7 +992,7 @@ export interface DistroHeader {
 	size: number;
 	/** Bytes from the start of the image that a boot reads (= size: the whole image; 0: no hint). */
 	prefetch: number;
-	/** The end of what to fetch in the background once the boot is done, [prefetch, background): the warm set (0: none). */
+	/** The end of the warm set, [prefetch, background), fetched in the background once the guest first reads in it (0: none). */
 	background: number;
 	/** The distro's name (/usr/lib/kw-distro) and image id (/usr/lib/kw-image). */
 	distro: string;
@@ -1052,10 +1055,9 @@ export interface HttpBaseOptions {
 	prefetch?: number | false;
 	/**
 	 * Then fetch [prefetch, background) in the background (the warm set:
-	 * what the first commands after the boot read): once the prefetch has
-	 * settled, the image has been read from (the guest runs: an image is
-	 * often opened while its kernel still loads) and then neither read nor
-	 * requested for a second (the boot is done),
+	 * the files of a command a user may run next, Debian's apt): once the
+	 * prefetch has settled and the guest has first read in that range (it
+	 * runs one of them; a guest that never does fetches none of it),
 	 * in sequential streamed pieces of `maxRequest` bytes, one at a time, so
 	 * a read waits at most for its own bytes of the piece in flight and
 	 * fetches chunks of a later piece itself. Not with the browser's Save-Data
@@ -1078,7 +1080,7 @@ export interface HttpBaseStats {
 	prefetch: number;
 	prefetchBytes: number;
 	prefetchState: "none" | "running" | "done" | "failed";
-	/** The background tier [prefetch, background) fetched after the boot settles: its end (0: none), the bytes it brought, and how it went. */
+	/** The background tier [prefetch, background), fetched once the guest reads in it: its end (0: none), the bytes it brought, and how it went (waiting: for that read). */
 	background: number;
 	backgroundBytes: number;
 	backgroundState: "none" | "waiting" | "running" | "done" | "failed" | "skipped";
@@ -1097,8 +1099,8 @@ export class HttpBase implements DiskBase {
 	chunks: Map<number, Uint8Array> = new Map();
 	/** Chunk index -> fetch in flight (a prefetched chunk: until its bytes arrived). */
 	pending: Map<number, Promise<void>> = new Map();
-	/** read() calls so far (the background tier waits for the first, then for a second without one). */
-	#reads = 0;
+	/** The background tier's chunks [c0, c1) and what starts it, until the first read in them (HttpBaseOptions.background). */
+	#warm: { c0: number; c1: number; go: () => void } | null = null;
 	stats: HttpBaseStats = {
 		requests: 0, bytes: 0, lazyRequests: 0, prefetch: 0, prefetchBytes: 0, prefetchState: "none",
 		background: 0, backgroundBytes: 0, backgroundState: "none", aheadRequests: 0, aheadBytes: 0,
@@ -1158,9 +1160,13 @@ export class HttpBase implements DiskBase {
 	}
 
 	read(off: number, len: number): MaybePromise<Uint8Array> {
-		this.#reads++;
 		const cs = this.chunkSize;
 		const c0 = Math.floor(off / cs), c1 = Math.floor((off + len - 1) / cs);
+		const w = this.#warm;
+		if (w && c1 >= w.c0 && c0 < w.c1) {
+			this.#warm = null;
+			w.go();
+		}
 		const waits: Promise<void>[] = [];
 		let runStart = -1, miss = -1;
 		const flushRun = (end: number) => {
@@ -1365,10 +1371,9 @@ export class HttpBase implements DiskBase {
 
 	/**
 	 * The background tier (HttpBaseOptions.background): [from, to) once
-	 * `boot` (the prefetch) has settled, the first read() has come and then
-	 * no read() and no request for a second, in pieces of maxChunks chunks,
-	 * one after the other. A failed
-	 * piece ends it (what is left is read lazily).
+	 * `boot` (the prefetch) has settled and a read() has asked for a chunk
+	 * of it, in pieces of maxChunks chunks, one after the other, from
+	 * `from`. A failed piece ends it (what is left is read lazily).
 	 */
 	async #background(from: number, to: number, validator: string, boot: Promise<void>): Promise<void> {
 		this.stats.background = to;
@@ -1377,14 +1382,9 @@ export class HttpBase implements DiskBase {
 			this.stats.backgroundState = "skipped";
 			return;
 		}
+		const cs = this.chunkSize;
+		await new Promise<void>((go) => { this.#warm = { c0: Math.floor(from / cs), c1: Math.ceil(to / cs), go }; });
 		await boot;
-		const nap = (ms: number) => new Promise<void>((r) => (setTimeout(r, ms) as unknown as { unref?: () => void }).unref?.());
-		while (!this.#reads) await nap(250);
-		for (let seen = this.stats.requests + this.#reads, quiet = 0; quiet < 1000;) {
-			await nap(250);
-			const now = this.stats.requests + this.#reads;
-			if (now !== seen || this.pending.size) { seen = now; quiet = 0; } else quiet += 250;
-		}
 		this.stats.backgroundState = "running";
 		const piece = this.maxChunks * this.chunkSize;
 		try {

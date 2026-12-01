@@ -60,11 +60,18 @@ const LINK_TIMEOUT_MS = 30000;
 
 export interface GlOptions {
 	/**
-	 * The wasm renderer: the emscripten module virgl.mjs (with virgl.wasm
-	 * next to it). Default: the one next to the SDK's web entry
-	 * (dist/virgl.mjs, export `unkernel/virgl.mjs`).
+	 * The wasm renderer: the emscripten module virgl.mjs. Default: the one
+	 * next to the SDK's web entry (dist/virgl.mjs, export
+	 * `unkernel/virgl.mjs`).
 	 */
 	module?: string | URL;
+	/**
+	 * The module's virgl.wasm. Default: with the default `module`, the one
+	 * next to the SDK's web entry (dist/virgl.wasm, which the web entry
+	 * names by `new URL(..., import.meta.url)`, so that bundlers emit it);
+	 * with a `module` of your own, the virgl.wasm next to that module.
+	 */
+	wasm?: string | URL;
 	/**
 	 * A vtest renderer of your own (gl/bridge/README.md, The renderer in the
 	 * page) in place of the wasm module, initialized here; works on any
@@ -287,6 +294,15 @@ export class GlHost {
 	}
 }
 
+/**
+ * @internal A platform's wasm renderer: virgl.mjs, and its virgl.wasm where
+ * the platform names it (else the module finds the one next to itself).
+ */
+export interface GlModuleSource {
+	module: URL;
+	wasm?: URL;
+}
+
 /** The module's JS helpers (gl/wasm/post.js) that GlHost uses. */
 interface VirglModule {
 	virgl: {
@@ -331,14 +347,16 @@ function rendererAttrs(module: VirglModule): WebGLContextAttributes {
  * OffscreenCanvas (1x1: vrend draws into its own framebuffers; virtio-gpu
  * sizes it to the scanout to present).
  */
-async function loadGlCore(url: string, log: (msg: string) => void): Promise<GlCore> {
+async function loadGlCore(url: string, wasm: string | undefined, log: (msg: string) => void): Promise<GlCore> {
 	if (typeof OffscreenCanvas !== "function") throw new Error("no OffscreenCanvas here, so no WebGL2");
 	// A second load (a new renderer after a loss) imports nothing again; the
 	// module's factory makes a new instance (its own heap and GL tables),
 	// fetching virgl.wasm again (from the HTTP cache, normally).
 	const mod = await import(/* @vite-ignore */ url) as { default: (o: object) => Promise<VirglModule> };
 	const say = (s: string) => log(`[gl] virgl: ${s}`);
-	const Module = await mod.default({ print: say, printErr: say });
+	// `wasm`: virgl.wasm where the entry named it (a bundler moves and renames
+	// it), in place of the module's own new URL("virgl.wasm", import.meta.url).
+	const Module = await mod.default({ print: say, printErr: say, ...(wasm ? { locateFile: (p: string) => p.endsWith(".wasm") ? wasm : p } : {}) });
 	const gl = new OffscreenCanvas(1, 1).getContext("webgl2", rendererAttrs(Module));
 	if (!gl) throw new Error("no WebGL2 context (OffscreenCanvas.getContext(\"webgl2\") gave none)");
 	// Made while the GPU is away (its process restarting after a crash): the
@@ -398,6 +416,7 @@ export class GlLoader {
 	/** The first renderer (the first load). */
 	readonly loaded: Promise<GlCore>;
 	#url: string;
+	#wasm: string | undefined;
 	#log: (msg: string) => void;
 	#settle!: { resolve: (c: GlCore) => void; reject: (e: Error) => void };
 	#started = false;
@@ -409,9 +428,10 @@ export class GlLoader {
 	#renewFailedAt = -Infinity;
 	#onLost = new Set<(c: GlCore) => void>();
 
-	/** `failed`: it cannot be had at all (no WebGL2 context when probed), so load() rejects with that. */
-	constructor(url: string, log: (msg: string) => void, eager: boolean, failed?: string) {
+	/** `wasm`: the module's virgl.wasm, if not the one next to it. `failed`: it cannot be had at all (no WebGL2 context when probed), so load() rejects with that. */
+	constructor(url: string, wasm: string | undefined, log: (msg: string) => void, eager: boolean, failed?: string) {
 		this.#url = url;
+		this.#wasm = wasm;
 		this.#log = log;
 		this.status = { state: failed ? "failed" : "idle", eager, startedAt: null, loadMs: null, error: failed || null, what: null, webgl: null, losses: 0, renewals: 0 };
 		this.loaded = new Promise<GlCore>((resolve, reject) => (this.#settle = { resolve, reject }));
@@ -429,7 +449,7 @@ export class GlLoader {
 		st.state = "loading";
 		st.startedAt = t0;
 		if (!st.eager) this.#log("[host] gl: the guest's first GL use: loading the renderer (virgl.mjs, virgl.wasm, a WebGL2 context)");
-		loadGlCore(this.#url, this.#log).then((c) => {
+		loadGlCore(this.#url, this.#wasm, this.#log).then((c) => {
 			st.loadMs = performance.now() - t0;
 			this.#up(c);
 			this.#log(`[host] gl: renderer loaded in ${(st.loadMs / 1000).toFixed(2)} s: ${st.what}; ${st.webgl}`);
@@ -462,7 +482,7 @@ export class GlLoader {
 		st.state = "loading";
 		st.startedAt = t0;
 		this.#log("[host] gl: a GL program after the WebGL2 context was lost: making a new renderer (a new module instance on a new WebGL2 context)");
-		const p = loadGlCore(this.#url, this.#log).then((n) => {
+		const p = loadGlCore(this.#url, this.#wasm, this.#log).then((n) => {
 			st.loadMs = performance.now() - t0;
 			st.renewals++;
 			this.#up(n);
@@ -657,15 +677,17 @@ function webglName(gl: WebGL2RenderingContext): string {
  * VM), before the kernel boots: the renderer's loader (started now with
  * `eager`; else only a WebGL2 context is tried, probeWebGl2()) and, with
  * `gpu`, virtio-gpu's renderer side, or undefined with a log line where GL
- * cannot be had. `defaultModule` is the platform's virgl.mjs (web entry
- * only). `restoring`: a snapshot resumes, whose device offered 3D if it
+ * cannot be had. `defaultModule` is the platform's virgl.mjs and
+ * virgl.wasm (web entry only). `restoring`: a snapshot resumes, whose device offered 3D if it
  * was made where this could load; then the probe is skipped, so the device
  * offers 3D again (a failure shows at the guest's next 3D use).
  */
-export function prepareGl(opt: GlOption | undefined, gpu: boolean, vsock: boolean, defaultModule: URL | undefined, log: (msg: string) => void, restoring = false): GlPrep | undefined {
+export function prepareGl(opt: GlOption | undefined, gpu: boolean, vsock: boolean, defaultModule: GlModuleSource | undefined, log: (msg: string) => void, restoring = false): GlPrep | undefined {
 	if (!opt) return undefined;
 	const opts: GlOptions = opt === true ? {} : opt;
-	const module = opts.module ?? defaultModule;
+	const module = opts.module ?? defaultModule?.module;
+	// The platform's virgl.wasm goes with its own module only.
+	const wasm = opts.wasm ?? (opts.module ? undefined : defaultModule?.wasm);
 	if (opts.renderer) {
 		if (gpu) log("[host] gpu: 2D only: gl.renderer is a vtest renderer, which virtio-gpu cannot use");
 		if (!vsock) {
@@ -693,7 +715,7 @@ export function prepareGl(opt: GlOption | undefined, gpu: boolean, vsock: boolea
 		const ms = (performance.now() - t0).toFixed(1);
 		log(failed ? `[host] gl: ${failed} (probed in ${ms} ms): no renderer` : `[host] gl: WebGL2 is there (probed in ${ms} ms); the renderer loads on the guest's first GL use`);
 	}
-	const loader = new GlLoader(String(module), log, eager, failed || undefined);
+	const loader = new GlLoader(String(module), wasm === undefined ? undefined : String(wasm), log, eager, failed || undefined);
 	if (eager) loader.load().catch(() => {});
 	if (!gpu) return { opts, loader };
 	if (failed) {

@@ -282,14 +282,6 @@ Open:
      say, 1 ms could take a ticket; nothing measured needs it), and
      nothing switches `kw_spin_unfair=` by itself. Bare `cpu_relax()`
      loops (seqcount retries) do not take the timer.
-   - Aligned `get_user()` and `put_user()` copy through `memcpy` (wasm
-     `memory.copy`), which the wasm spec does not make single-copy
-     atomic on a shared memory, unlike plain wasm loads and stores: a
-     futex word read beside user stores on another CPU could tear.
-     None seen (2026-11-17: 7.8 million `FUTEX_WAIT` reads of a word
-     another CPU flips between 0 and ~0, 2 CPUs), and the futex paths
-     retry on an unexpected value. Scalar `__get_user_fn` and
-     `__put_user_fn` for aligned 1, 2, 4 and 8 bytes would make it so.
    - Browsers (2026-11-17; js.md, CPU threads; web.md, Several CPUs):
      `js/web/cpu.ts` starts each CPU as a Web Worker, nested in worker
      mode's kernel worker (CPU 0 must be able to block, so not on a
@@ -348,13 +340,12 @@ Open:
     Suspend and resume (web.md). A snapshot stays restorable only
     while its disks are unchanged; vsock sessions and guest TCP
     connections do not survive a restore (the guest's ends are reset), but
-    host file systems do, with their open files (inline only; worker-mode
-    snapshots refuse while anything is mounted). Next, roughly in order:
+    host file systems do, with their open files (in worker mode only with
+    `commit`: other worker-mode snapshots refuse while anything is
+    mounted). Next, roughly in order:
     - **Rewind and fork**: restore one snapshot again after the disk moved
       on, or several times. Needs the disk state frozen at the seal, e.g.
       the CowDisk overlay frozen as a read-only layer under a new one.
-    - **Mounts in worker-mode snapshots**: the owner's 9p state would have
-      to be saved at the worker's snapshot point.
     - **Fewer EBUSY refusals**: a job-control-stopped task (^Z) never
       parks, because `arch_do_signal_or_restart` keeps the restart state
       in locals (moving `retval`, `restart_addr` and `continue_addr` into
@@ -438,9 +429,6 @@ Open:
   writing claude's 357 MB and opencode's 248 MB to the IndexedDB data disk
   has not been timed, and every app's first run there waits on Wisp
   instead of the host's network.
-- **kwfb: mmap racing a mode change.** An `mmap` of `/dev/fb0` racing a
-  mode change from another thread of the same program can map the old
-  buffer (found 2026-11-16, on UP too). Not fixed.
 - **One long syscall delays the host.** Every syscall and page fault
   costs 1000 instructions of the 200k slice, so kernel-bound
   loops end slices, but a single syscall that stays in the kernel for long

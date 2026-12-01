@@ -1,7 +1,8 @@
 # SMP kernel
 
 The `CONFIG_SMP` build of the same tree: `make kw_defconfig kw_smp.config`
-(`arch/wasm/configs/kw_smp.config`: SMP, `NR_CPUS` 16), linked with
+(`arch/wasm/configs/kw_smp.config`: SMP, `NR_CPUS` 16, and the options
+of a Kubernetes node, config.md), linked with
 `--shared-memory`, with kwemu built by `zig build -Dkwemu-atomics=true`.
 `kernel/build.sh smp` builds it into `vendor/build/kernel-smp` (kernel.md,
 Two kernels). Every SMP piece is `#ifdef CONFIG_SMP` or compiles away, so
@@ -346,15 +347,34 @@ if one is called there (js.md). So:
     handler sends it.
   - kwinput: the open/close callbacks update the open mask inside the
     call, which serialises them.
-  - kwsnd: open, prepare and close send their event through it. The timer
-    is pinned to CPU 0 (`HRTIMER_MODE_REL_PINNED`). A trigger (atomic) on
+  - kwserial: startup, shutdown, set_termios, break_ctl and tx_empty. A
+    start_tx, set_mctrl or unthrottle (atomic) on another CPU raises
+    `WASM_IRQ_SERIAL` on CPU 0, whose handler sends the output signals and
+    the bytes waiting in the transmit FIFO; its retry work item runs on CPU
+    0.
+  - kwbt: hdev open and close. A send on another CPU (the hci
+    workqueue's kworkers run anywhere) queues the packet and raises
+    `WASM_IRQ_BT` on CPU 0, whose handler sends the queue; the attach and
+    receive work items run on CPU 0.
+  - kwusb: no process-context calls. An enqueue, a dequeue or a port
+    reset (any context) on another CPU queues its URB, cancel or reset and
+    raises `WASM_IRQ_USB` on CPU 0, whose handler sends them in order (an
+    endpoint's URBs keep their order: CPU 0 itself submits behind a
+    non-empty queue); its port work item runs on CPU 0.
+  - kwsnd: open, prepare and close send their event through it. Each
+    stream's timer (playback, capture) is pinned to CPU 0 (`HRTIMER_MODE_REL_PINNED`). A trigger (atomic) on
     another CPU leaves its start or stop in the stream and queues a work
     item on CPU 0 (`system_highpri_wq`), which sends it and starts the
     timer. Whatever sends an event first sends those left (between two
     prepares a stream starts and stops at most once), and the tick sends a
     start before its frames, so the host sees them in order.
+  - kwcam: STREAMON and STREAMOFF send the stream call and start or cancel
+    the frame timer in one `kw_host_call()`, so the timer is pinned to CPU
+    0 and its frame imports are made there. The H.264 controls (an ioctl
+    on any CPU) leave their values and a key frame asked for in the
+    device (WRITE_ONCE, xchg), which CPU 0's tick passes to the host.
 - The host reads and writes these devices' memory (block data, pixels, shm
-  pages, PCM, input events) while other CPUs run, as a DMA engine would:
+  pages, PCM, camera frames, input events) while other CPUs run, as a DMA engine would:
   block data belongs to its request until it ends, and framebuffer tearing
   is as on UP. WASI's scratch buffers for the clock and writes are per CPU;
   the rest is CPU 0's.

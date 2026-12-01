@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The live numbers of System's Overview (components/Overview.tsx), of the
-// top bar's resource meters (components/TopBar.tsx) and of the Control
-// Center's resources (components/Glance.tsx): one sampler that reads the guest's /proc,
+// top bar's applets (components/applets/: their items and panels) and of the
+// desktop's resource widget (components/Widget.tsx): one sampler that reads the guest's /proc,
 // the SDK's host counters and guest GL's and guest Vulkan's counters, and
 // keeps a short history of them for the charts.
 //
@@ -11,12 +11,16 @@
 //   builtins only (read, printf, case: no program is started, so nothing is
 //   read from the distro image), which prints /proc/stat's CPU lines, part of
 //   /proc/meminfo, /proc/loadavg, /proc/uptime, the kernel release,
-//   /proc/net/dev, each interface's operstate and a line per user process
-//   (kernel threads left out); every DF_EVERY full samples also `df -kP /
-//   /data`, the one program it runs. A light sample (below) prints only the
-//   CPU lines, memory, load, uptime and /proc/net/dev. It runs as the
-//   guest's default user (`user`, or root on the base shell): everything it
-//   reads is world-readable.
+//   /proc/net/dev, the LISTEN lines of /proc/net/tcp and tcp6 (ports.ts),
+//   each interface's operstate and a line per user process (kernel threads
+//   left out); every DF_EVERY full samples also `df -kP / /data`, and when a
+//   socket listens whose owner was not looked up yet (the sampler keeps
+//   them by inode, for this kernel), an `ls -ln` of /proc/<pid>/exe and
+//   /proc/<pid>/fd/ to find the process holding it: the only programs it
+//   runs. A light sample (below) prints only the CPU lines, memory, load,
+//   uptime, /proc/net/dev and the listening sockets. It runs as the guest's default user (`user`, or root
+//   on the base shell): everything it reads is world-readable, but other
+//   users' /proc/<pid>/fd is not, so their servers' owners stay unknown.
 // - Host counters without the guest (vm.stats(): block I/O, the JIT's
 //   compiles, task switches, kwemu's instruction count on a stats kernel),
 //   taken with each sample, and guest GL's (vm.gl: the renderer's state and
@@ -31,7 +35,7 @@
 //   use, and before that (or with the option off: no vm.gl, no vm.vk) there
 //   is nothing to read.
 // - Users: useStats() (full: the Overview while System's window shows it,
-//   the top bar's Resources while it is open) samples every INTERVAL ms with the
+//   a resource applet's panel while it is open) samples every INTERVAL ms with the
 //   full snippet; useStats("lite") (the top bar, always mounted, and the desktop's widget) samples
 //   every LITE_INTERVAL ms with the light one while no full user is
 //   mounted. Either way it is one sampler: never two reads at once, one
@@ -48,12 +52,15 @@
 //   light samples too. A sample that could not read the guest has nulls for
 //   the guest's fields (a gap in the charts). A light sample keeps the last
 //   full one's kernel release and interface states; it has no processes or
-//   df.
+//   df. The listening servers (ports, grouped by port with their owners)
+//   are the last read's, kept while a read fails, and dropped while the
+//   machine does not run.
 // - The parsing is pure functions of the snippet's text (parseSample(),
 //   derive()), which work outside the browser too.
 import { useEffect, useSyncExternalStore } from "react";
 import { KW } from "./kw.ts";
 import type { InstanceStats, KernelHandle } from "./sdk.ts";
+import { groupPorts, parseOwners, parseTcp, type GuestPort, type Listener, type Owner } from "./ports.ts";
 import { createStore, phase, ui$, type Phase } from "./store.ts";
 import { stats as wlStats } from "./wayland/buffers.ts";
 
@@ -72,11 +79,14 @@ export const GAP = INTERVAL * 5;
 
 /**
  * Prints the sections the parsers read, each after a line `@name`. $1 = df:
- * df too; $2 = lite: only stat, mem, load, up and net. Builtins only, so it is cheap in the guest and reads nothing from
+ * df too; $2 = lite: only stat, mem, load, up, net and tcp; $3: the
+ * listening sockets' inodes whose owner was looked up already (space
+ * separated); for any other one @own lists `inode pid comm` (and `x pid
+ * exe`) from an ls of /proc/<pid>/fd and exe. Builtins only but for df and that ls, so it is cheap in the guest and reads nothing from
  * the distro image; a file that cannot be read leaves its section empty.
  */
 export const STATS_SH = [
-	"w=$1 l=$2",
+	"w=$1 m=$2 k=\" $3 \" n=",
 	"p() { while IFS= read -r l; do printf '%s\\n' \"$l\"; done; }",
 	"echo @stat",
 	"while IFS= read -r l; do case $l in cpu*|ctxt*|procs_r*) printf '%s\\n' \"$l\";; esac; done 2>/dev/null </proc/stat",
@@ -88,7 +98,17 @@ export const STATS_SH = [
 	"p 2>/dev/null </proc/uptime",
 	"echo @net",
 	"p 2>/dev/null </proc/net/dev",
-	"[ \"$l\" = lite ] && exit 0",
+	// LISTEN (state 0A) sockets; their inodes (field 10) not in $3 go into $n.
+	"echo @tcp",
+	"for f in /proc/net/tcp /proc/net/tcp6; do [ -r \"$f\" ] || continue; while IFS= read -r t; do case $t in *' 0A '*) printf '%s\\n' \"$t\"; " +
+		"set -- $t; [ -n \"${10}\" ] && case $k in *\" ${10} \"*) ;; *) n=\"$n ${10} \";; esac;; esac; done 2>/dev/null <\"$f\"; done",
+	// Who holds them: `ls -ln` of every /proc/<pid>/fd (another user's is unreadable: left out), and of the
+	// executables (`x pid path`: Node names its main thread, so its comm, "MainThread").
+	"if [ -n \"$n\" ]; then echo @own; ls -ln /proc/[0-9]*/exe /proc/[0-9]*/fd/ 2>/dev/null | while IFS= read -r t; do case $t in " +
+		"/proc/*:) i=${t#/proc/}; i=${i%%/*};; *' -> socket:'*) s=${t##*socket:?}; s=${s%]}; case $n in *\" $s \"*) " +
+		"c=; read -r c 2>/dev/null </proc/$i/comm; printf '%s %s %s\\n' \"$s\" \"$i\" \"$c\";; esac;; " +
+		"*'/exe -> '*) e=${t#*/proc/}; printf 'x %s %s\\n' \"${e%%/*}\" \"${t#*/exe -> }\";; esac; done; fi",
+	"[ \"$m\" = lite ] && exit 0",
 	"echo @rel",
 	"p 2>/dev/null </proc/sys/kernel/osrelease",
 	"echo @if",
@@ -130,6 +150,10 @@ export interface Raw {
 	procs: Proc[];
 	/** null: df did not run this time. */
 	df: DfRow[] | null;
+	/** Listening TCP sockets. */
+	listen: Listener[];
+	/** The owners looked up this time (null: none was). */
+	owners: Owner[] | null;
 }
 
 /** The snippet's output by section. */
@@ -245,6 +269,8 @@ export function parseSample(text: string): Raw {
 		ifs: parseIfs(s.if ?? []),
 		procs: parsePs(s.ps ?? []),
 		df: s.df ? parseDf(s.df) : null,
+		listen: parseTcp(s.tcp ?? []),
+		owners: s.own ? parseOwners(s.own) : null,
 	};
 }
 
@@ -411,13 +437,15 @@ export interface StatsState {
 	gpu: GpuInfo | null;
 	/** Guest Vulkan at the last sample, or null without it. */
 	vk: VkInfo | null;
+	/** The guest's listening TCP servers at the last read that worked (ports.ts), or null before one and while the machine does not run. */
+	ports: GuestPort[] | null;
 	/** The last guest read failed, or none has been made: the cards that need the guest wait. */
 	waiting: boolean;
 	/** Why no sample is being taken now ("" while sampling). */
 	idle: string;
 }
 
-const $ = createStore<StatsState>({ points: [], guest: null, df: null, host: null, gpu: null, vk: null, waiting: true, idle: "" });
+const $ = createStore<StatsState>({ points: [], guest: null, df: null, host: null, gpu: null, vk: null, ports: null, waiting: true, idle: "" });
 export const stats$ = $;
 
 /** Mounted users: full (the Overview) and light (the top bar). */
@@ -435,6 +463,21 @@ let prevHost: { t: number; s: InstanceStats } | null = null;
 let prevGpu: { t: number; frames: number; submits: number | null; busyMs: number | null } | null = null;
 /** Guest Vulkan's renderer counters at the last sample (with the device losses then: a new renderer counts from 0). */
 let prevVk: { t: number; losses: number; r: NonNullable<VkInfo["renderer"]>; busyMs: number } | null = null;
+/** The listening sockets' owners looked up, by inode (null: not found, another user's process), for the kernel `ownersOf`; only those still listening. */
+let owners = new Map<number, Owner | null>();
+let ownersOf: KernelHandle | null = null;
+
+/** The owners a read looked up into `owners` (the first process found for each inode asked), then its ports. */
+function notePorts(raw: Raw): GuestPort[] {
+	if (raw.owners) {
+		const asked = raw.listen.filter((l) => !owners.has(l.inode));
+		for (const o of raw.owners) if (!owners.get(o.inode) && asked.some((l) => l.inode === o.inode)) owners.set(o.inode, o);
+		for (const l of asked) if (!owners.has(l.inode)) owners.set(l.inode, null);
+	}
+	const live = new Set(raw.listen.map((l) => l.inode));
+	for (const i of owners.keys()) if (!live.has(i)) owners.delete(i);
+	return groupPorts(raw.listen, owners);
+}
 
 /** Why sampling does not run in each phase of the machine (store.ts phase()); "": it may. */
 const PHASE_WHY: Record<Phase, string> = {
@@ -462,7 +505,13 @@ async function tick(): Promise<void> {
 	if (!users() || inflight) return;
 	const why = blocked();
 	if ($.get().idle !== why) $.set({ idle: why });
-	if (why) { prevHost = prevGpu = prevVk = null; schedule(); return; }
+	if (why) {
+		prevHost = prevGpu = prevVk = null;
+		// Not running (not merely hidden): its servers are not there to open.
+		if (!document.hidden && $.get().ports) { $.set({ ports: null }); owners = new Map(); }
+		schedule();
+		return;
+	}
 	inflight = true;
 	const t0 = Date.now();
 	try {
@@ -497,13 +546,16 @@ async function sample(vm: KernelHandle): Promise<void> {
 	const vk = sampleVk(vm, pt);
 	// The guest: one exec of the snippet.
 	const st = $.get();
-	let guest = st.guest, df = st.df, waiting = false;
+	let guest = st.guest, df = st.df, ports = st.ports, waiting = false;
 	const isFull = full > 0;
+	if (ownersOf !== vm) { owners = new Map(); ownersOf = vm; }
 	try {
 		const withDf = isFull && (df === null || fullReads % DF_EVERY === 0);
-		const r = await vm.exec("/bin/sh", ["-c", STATS_SH, "sh", withDf ? "df" : "", isFull ? "" : "lite"], { timeout: 4000, signal: AbortSignal.timeout(8000) });
+		const known = [...owners.keys()].join(" ");
+		const r = await vm.exec("/bin/sh", ["-c", STATS_SH, "sh", withDf ? "df" : "", isFull ? "" : "lite", known], { timeout: 4000, signal: AbortSignal.timeout(8000) });
 		const raw = parseSample(r.stdout);
 		if (!raw.stat && !raw.mem) throw new Error("nothing read");
+		ports = notePorts(raw);
 		if (isFull) fullReads++;
 		else if (guest) { raw.release ||= guest.raw.release; raw.ifs = guest.raw.ifs; }
 		const prev = guest && t - guest.t < GAP ? guest.raw : null;
@@ -517,7 +569,7 @@ async function sample(vm: KernelHandle): Promise<void> {
 	}
 	const points = [...$.get().points, pt];
 	if (points.length > RING) points.splice(0, points.length - RING);
-	$.set({ points, guest, df, host, gpu, vk, waiting });
+	$.set({ points, guest, df, host, gpu, vk, ports, waiting });
 }
 
 /** Guest GL's state and rates (into pt) from vm.gl, or null without it; property reads only. */
@@ -592,7 +644,7 @@ function onVisibility(): void {
 
 /**
  * The sampler's state; sampling runs while a component that calls this is
- * mounted: "full" (the default: the Overview, the top bar's Resources) at
+ * mounted: "full" (the default: the Overview, a resource applet's panel) at
  * INTERVAL with the full snippet, "lite" (the top bar) at LITE_INTERVAL with
  * the light one while no full user is mounted.
  */

@@ -13,13 +13,19 @@
 // The platform starts the worker (Platform.spawnWorker: node/worker.ts,
 // web/worker.ts).
 
-import { isDiskSpec, isNetSpec, type DiskSpec, type DiskState, type NetSpec, type SkippedDisk } from "./devices.ts";
+import { isDiskSpec, isNetSpec, startTailscale, type DiskSpec, type DiskState, type NetSpec, type SkippedDisk } from "./devices.ts";
+import type { TailscaleClient } from "./tailscale/client.ts";
 import { distroSpecOf, readOnlySpec, type DistroInfo } from "./distro.ts";
 import type { DisplayFrame, DisplayMode, DisplayOption, DisplaySize } from "./display.ts";
 import type { Evdev, InputState } from "./input.ts";
-import type { SoundOption, SoundState } from "./sound.ts";
+import type { SoundInOption, SoundOption, SoundState } from "./sound.ts";
+import { cameraSourceCodecs, createCameraFrames, type CameraFormat, type CameraFrameStore, type CameraOption } from "./camera.ts";
+import { createChunkRing } from "./camera-chunks.ts";
 import { VsockHost, type VsockStats } from "./vsock.ts";
 import { ShmClient, ShmError, ShmInPlace, type ShmCall, type ShmCallResult, type ShmLocal } from "./shm.ts";
+import { SerialHost, serialPorts, type SerialOption } from "./serial.ts";
+import { BluetoothHost, type BluetoothOption } from "./bluetooth.ts";
+import { UsbRemote, usbPorts, usbTransfer, type UsbOption } from "./usb.ts";
 import { attachOn, connectOn, execOn, spawnOn, ttySessions, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
 import { fetchOver } from "./http.ts";
 import { CommandTable, type HostCommand, type parseCommands } from "./commands.ts";
@@ -28,7 +34,7 @@ import type { GlHost } from "./gl.ts";
 import type { VkHost } from "./vk.ts";
 import type { VaHost } from "./va.ts";
 import type { GpuRenderer } from "./gl-gpu.ts";
-import { FrameClient, RemoteEvdev, SoundBridge } from "./worker-devices.ts";
+import { CameraBridge, FrameClient, RemoteEvdev, SoundBridge, SoundInBridge } from "./worker-devices.ts";
 import { SharedOwner, newSharedControl, sharedMemoryAvailable, type KernelTransport } from "./worker-shared.ts";
 import type { CreateKernelOptions, InstanceStats, KernelHandle, Platform, BootProgress, VsockOption } from "./instance.ts";
 import type { ExitResult } from "./kernel.ts";
@@ -37,6 +43,7 @@ import { moduleIsMemory64 } from "./kernel.ts";
 import { BootError, loadBytes, loadKernelModule, type BootFailStage, type KernelSource } from "./load.ts";
 import { ConsoleRing, ConsoleRingReader, newConsoleRing } from "./console-ring.ts";
 import { createSoundRing } from "./sound-ring.ts";
+import { createSoundInRing } from "./sound-in-ring.ts";
 import { ConsoleOutput, errorText } from "./output.ts";
 import { SHARED_SNAPSHOT_BYTES, SnapshotCommitError, newSnapshotMemory, receivedSnapshot, restoreSnapshotMemory, sentSnapshot, snapshotTransfer, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
 import type { FromWorker, ToWorker, WorkerBootSpec, WorkerEndpoint, WorkerExit, WorkerSource } from "./worker-protocol.ts";
@@ -146,10 +153,28 @@ export interface WorkerKernelOptions {
 	onDisplay?: (mode: DisplayMode | null) => void;
 	onInput?: (state: InputState) => void;
 	sound?: SoundOption;
+	/** Capture: the source is asked here (SoundInBridge), the kernel's side is the worker's. */
+	soundIn?: SoundInOption;
+	/** The capture ring (sound-in-ring.ts), also sent in the boot spec: written here or by source.onRing. */
+	soundInRing?: SharedArrayBuffer;
+	/** The camera: the source is pulled here (CameraBridge), the kernel's side is the worker's. */
+	camera?: CameraOption;
+	/** The frame mailbox (camera.ts CameraFrames), also sent in the boot spec. */
+	cameraFrames?: SharedArrayBuffer;
+	/** Where the camera's frames are kept for the VA encoder, on this thread (camera.ts CameraFrameStore). */
+	cameraStore?: CameraFrameStore;
+	/** The chunk ring for compressed streams (camera-chunks.ts), also sent in the boot spec. */
+	cameraChunks?: SharedArrayBuffer;
 	/** The vsock protocol runs here (VsockHost); the worker's kernel only passes packets. */
 	vsock?: boolean | VsockOption;
 	/** kwshm: the API (ShmClient) runs here, the calls run in the worker. */
 	shm?: boolean;
+	/** kwserial: the ports (SerialHost and its backends) run here, the kernel's end in the worker. */
+	serial?: boolean | number | SerialOption;
+	/** kwbt: the controller (BluetoothHost and the controller object) runs here, the kernel's end in the worker. */
+	bluetooth?: boolean | BluetoothOption;
+	/** kwusb: the devices run in the worker (WebUSB opened there) or on this thread over messages (UsbRemote). */
+	usb?: boolean | number | UsbOption;
 	/** The shared transport's control block (worker-shared.ts), also sent in the boot spec; absent: messages. */
 	shared?: SharedArrayBuffer;
 	/** The console ring (console-ring.ts), also sent in the boot spec: read here. */
@@ -211,18 +236,32 @@ export class WorkerKernel implements KernelHandle {
 	#frames: FrameClient | undefined;
 	#sound: SoundBridge | undefined;
 	#soundState: SoundState | undefined;
+	#soundIn: SoundInBridge | undefined;
+	#soundInState: SoundState | undefined;
+	#camera: CameraBridge | undefined;
+	/** With the camera option: the stream as the worker last reported it. */
+	#cameraFormat: CameraFormat | null | undefined;
 	#shared: SharedOwner | undefined;
 	#console: ConsoleRingReader | undefined;
 	#encoder: TextEncoder | undefined;
 	#vsock: VsockHost | undefined;
 	#vsockOut: Uint8Array[] = [];
+	/** Packets sent to the guest (vsockIn of "snapshot-held" counts those the worker had delivered). */
+	#vsockSent = 0;
+	/** createKernel's mounts that a restore did not serve again (restoreMounts()). */
+	#mountsLeft: ReturnType<typeof parseMounts> | undefined;
 	#mounts: MountTable;
 	#commands: CommandTable;
 	#gl: GlHost | undefined;
 	#vk: VkHost | undefined;
 	#va: VaHost | undefined;
+	#tailscale: TailscaleClient | undefined;
+	#tunnelOut: Uint8Array[] = [];
 	#gpu: GpuRenderer | undefined;
 	#shm: ShmClient | undefined;
+	#serial: SerialHost | undefined;
+	#bluetooth: BluetoothHost | undefined;
+	#usb: UsbRemote | undefined;
 	#shmCalls = new Map<number, { resolve: (v: ShmCallResult) => void; reject: (e: Error) => void }>();
 	#nextShm = 1;
 	/** shm writes on their way: reads go as messages meanwhile, behind them. */
@@ -273,6 +312,14 @@ export class WorkerKernel implements KernelHandle {
 			this.#soundState = { open: false, playing: false, format: null };
 			if (typeof sound === "object") this.#sound = new SoundBridge(sound, post, opts.log, opts.soundRing);
 		}
+		if (opts.soundIn) {
+			this.#soundInState = { open: false, playing: false, format: null };
+			if (typeof opts.soundIn === "object") this.#soundIn = new SoundInBridge(opts.soundIn, post, opts.log, opts.soundInRing);
+		}
+		if (opts.camera) {
+			this.#cameraFormat = null;
+			if (typeof opts.camera === "object") this.#camera = new CameraBridge(opts.camera, post, opts.log, opts.cameraFrames, opts.cameraStore, opts.cameraChunks);
+		}
 		if (opts.vsock) {
 			// Packets for the guest, per burst: through the shared transport's
 			// ring (read at the kernel's next clock read; as a message while
@@ -287,6 +334,7 @@ export class WorkerKernel implements KernelHandle {
 			};
 			this.#vsock = new VsockHost({
 				send: (pkt) => {
+					this.#vsockSent++;
 					if (this.#vsockOut.push(pkt) === 1) queueMicrotask(flush);
 				},
 				bufferSize: typeof opts.vsock === "object" ? opts.vsock.bufferSize : undefined,
@@ -333,6 +381,16 @@ export class WorkerKernel implements KernelHandle {
 				},
 			});
 		}
+		const nSerial = serialPorts(opts.serial);
+		if (nSerial) {
+			// The ports run here (a page's SerialPort objects cannot be posted); the worker's
+			// kernel keeps what its imports answer at once, and the rest crosses as "serial" batches.
+			this.#serial = new SerialHost({ ports: nSerial, log: opts.log, send: (ops) => post({ t: "serial", ops }) });
+		}
+		// The controller runs here (Web Bluetooth's objects cannot be posted); its packets cross as "bt" batches.
+		if (opts.bluetooth) this.#bluetooth = new BluetoothHost({ log: opts.log, send: (ops) => post({ t: "bt", ops }) });
+		const nUsb = usbPorts(opts.usb);
+		if (nUsb) this.#usb = new UsbRemote(nUsb, (m, transfer) => post({ t: "usb", m }, transfer ?? usbTransfer(m)), opts.log);
 		this.exited = new Promise((r) => (this.#resolveExit = r));
 		this.started = new Promise((resolve, reject) => {
 			this.#resolveStarted = resolve;
@@ -373,6 +431,7 @@ export class WorkerKernel implements KernelHandle {
 			this.#skipped = m.skipped;
 			this.#isStarted = true;
 			this.#sound?.startRing();
+			this.#soundIn?.startRing();
 			this.#resolveStarted();
 			break;
 		case "boot-error":
@@ -426,11 +485,41 @@ export class WorkerKernel implements KernelHandle {
 		case "sound-wake":
 			this.#sound?.onWake();
 			break;
+		case "sound-in-state":
+			this.#soundInState = m.state;
+			this.#soundIn?.onState(m.state, m.event);
+			break;
+		case "camera-state":
+			this.#cameraFormat = m.format;
+			this.#camera?.onState(m.format, m.gen);
+			break;
+		case "camera-key":
+			this.#camera?.onKey(m.gen);
+			break;
+		case "camera-controls":
+			this.#cameraFormat = m.format;
+			this.#camera?.onControls(m.format, m.gen);
+			break;
 		case "vsock":
 			if (this.#vsock) for (const p of m.packets) this.#vsock.receive(p);
 			break;
 		case "vsock-ready":
 			this.#vsock?.deviceReady(m.guestCid, m.rxMax);
+			break;
+		case "tunnel":
+			if (this.#tailscale) for (const p of m.packets) this.#tailscale.sendPacket(p);
+			break;
+		case "tunnel-reset":
+			this.#tailscale?.guestReset();
+			break;
+		case "serial":
+			if (this.#serial) for (const op of m.ops) this.#serial.receive(op);
+			break;
+		case "bt":
+			if (this.#bluetooth) for (const op of m.ops) this.#bluetooth.receive(op);
+			break;
+		case "usb":
+			this.#usb?.receive(m.m);
 			break;
 		case "gpu": {
 			const gpu = this.#gpu;
@@ -483,7 +572,7 @@ export class WorkerKernel implements KernelHandle {
 			this.#shm?.detached(m.id);
 			break;
 		case "snapshot-held":
-			this.#commitHeld(m.id, this.#withTtys(m.snapshot));
+			this.#commitHeld(m.id, this.#withTtys(m.snapshot), m.vsockIn);
 			break;
 		case "snapshot-result": {
 			const w = this.#snapshots.get(m.id);
@@ -512,6 +601,47 @@ export class WorkerKernel implements KernelHandle {
 			this.#finish(m.result as WorkerExit);
 			break;
 		}
+	}
+
+	/**
+	 * @internal The node of `net.tailscale`, after the boot message: its
+	 * packets for the guest go to the worker's RemoteTunnel per microtask
+	 * (copied and transferred; taken at the kernel's next yield, as vsock's
+	 * without the shared transport), and its routes and names whenever they
+	 * change. Closed at exit.
+	 */
+	attachTailscale(ts: TailscaleClient, guest: boolean): void {
+		this.#tailscale = ts;
+		if (this.#result) {
+			void ts.close();
+			return;
+		}
+		// The tailnet address in the guest: scripts through kwtty from here; the worker hears the mode in "tunnel-config".
+		if (guest && this.#vsock) ts.attachGuest((script, signal) => this.exec("sh", ["-c", script], { signal, user: "root" }) as Promise<{ exitCode: number | null; stdout: string; stderr: string }>);
+		const post = (m: ToWorker, transfer?: ArrayBuffer[]) => { if (!this.#result) this.#endpoint.post(m, transfer); };
+		const flush = () => {
+			const packets = this.#tunnelOut;
+			this.#tunnelOut = [];
+			if (packets.length) post({ t: "tunnel", packets }, packets.map((p) => p.buffer as ArrayBuffer));
+		};
+		ts.onPacket = (ip) => {
+			if (this.#tunnelOut.push(ip.slice()) === 1) queueMicrotask(flush);
+		};
+		let last = "";
+		const config = () => {
+			const c = ts.tunnelConfig();
+			const json = JSON.stringify(c);
+			if (json === last) return;
+			last = json;
+			post({ t: "tunnel-config", config: c });
+		};
+		ts.on("status", config);
+		config();
+	}
+
+	/** With `net.tailscale`: the guest's Tailscale node, on this thread as inline. */
+	get tailscale(): TailscaleClient | undefined {
+		return this.#tailscale;
 	}
 
 	/** @internal Loading the kernel failed before the boot message was sent: end the worker. */
@@ -543,12 +673,15 @@ export class WorkerKernel implements KernelHandle {
 		clearTimeout(this.#stopTimer);
 		this.#evdev?.close();
 		this.#frames?.close();
+		this.#soundIn?.close();
+		this.#camera?.close();
 		this.#shared?.close(() => new ShmError("ECONNABORTED", "read: the kernel exited"));
 		this.#shmInPlace?.close();
 		this.#shmLocal = undefined;
 		this.#gl?.shutdown();
 		this.#vk?.shutdown();
 		this.#va?.shutdown();
+		void this.#tailscale?.close();
 		this.#commands.shutdown();
 		this.#mounts.shutdown();
 		this.#vsock?.shutdown();
@@ -557,6 +690,9 @@ export class WorkerKernel implements KernelHandle {
 		for (const c of this.#shmCalls.values()) c.reject(new ShmError("ECONNABORTED", "the kernel exited"));
 		this.#shmCalls.clear();
 		this.#shm?.shutdown();
+		this.#serial?.shutdown();
+		this.#bluetooth?.shutdown();
+		this.#usb?.shutdown();
 		if (!this.#isStarted) this.#rejectStarted(new BootError("boot", res.reason, { cause: res.error }));
 		this.#out.close();
 		// A sync still unanswered was not confirmed by a flush (the worker answers its own
@@ -766,7 +902,18 @@ export class WorkerKernel implements KernelHandle {
 
 	/** @internal createKernel's `mounts`, once the kernel runs. */
 	startMounts(list: ReturnType<typeof parseMounts>): void {
-		this.#mounts.mountAll(list);
+		this.#mounts.mountAll(this.#mountsLeft ?? list);
+	}
+
+	/**
+	 * @internal createKernel({ worker, restore, mounts }), before the worker
+	 * boots: serve the snapshot's mounts again here (their 9p servers run on
+	 * this thread). Returns the connections the restored kernel keeps.
+	 */
+	async restoreMounts(snap: KernelSnapshot, list: ReturnType<typeof parseMounts>): Promise<string[]> {
+		const { keep, rest } = await this.#mounts.restore(snap.devices?.vsock?.mounts, list);
+		this.#mountsLeft = rest;
+		return [...keep];
 	}
 
 	/** Host commands, as inline (commands.ts): the handlers run on this thread. */
@@ -834,10 +981,52 @@ export class WorkerKernel implements KernelHandle {
 		return this.#shm;
 	}
 
+	/**
+	 * With the serial option: the guest's serial ports, as inline
+	 * (SerialHost). The ports and their backends run on this thread; the
+	 * kernel's requests come from the worker in batches (at its next
+	 * suspension) and the answers go back as messages, which the worker takes
+	 * while the kernel is suspended (up to 20 ms while the guest is busy).
+	 */
+	get serial(): SerialHost | undefined {
+		return this.#serial;
+	}
+
+	/**
+	 * With the bluetooth option: the guest's Bluetooth controller, as inline
+	 * (BluetoothHost). The controller runs on this thread; the kernel's
+	 * packets come from the worker in batches (at its next suspension) and
+	 * the controller's go back as messages.
+	 */
+	get bluetooth(): BluetoothHost | undefined {
+		return this.#bluetooth;
+	}
+
+	/**
+	 * With the usb option: the guest's USB devices. The devices' end runs in
+	 * the worker, next to the kernel; a WebUSB device the worker can open
+	 * itself is driven there, any other backend on this thread over messages
+	 * (usb.ts UsbRemote).
+	 */
+	get usb(): UsbRemote | undefined {
+		return this.#usb;
+	}
+
 	/** With the sound option: the playback state, as the worker last reported it. */
 	get sound(): { readonly state: SoundState; readonly playing: boolean } | undefined {
 		const s = this.#soundState;
 		return s ? { state: s, playing: s.playing } : undefined;
+	}
+
+	/** With the soundIn option: the capture state, as the worker last reported it. */
+	get soundIn(): { readonly state: SoundState; readonly capturing: boolean } | undefined {
+		const s = this.#soundInState;
+		return s ? { state: s, capturing: s.playing } : undefined;
+	}
+
+	/** With the camera option: the stream, as the worker last reported it. */
+	get camera(): { readonly format: CameraFormat | null } | undefined {
+		return this.#cameraFormat === undefined ? undefined : { format: this.#cameraFormat };
 	}
 
 	/**
@@ -862,13 +1051,15 @@ export class WorkerKernel implements KernelHandle {
 	 * Save the machine, as KernelInstance.snapshot(): the worker takes the
 	 * snapshot and transfers it here (its memory is not copied again).
 	 * Resume it with createKernel({ restore }), in worker mode or inline.
-	 * Rejects while host file systems are mounted, as inline.
+	 * Host file systems are kept only with `commit`, while the kernel waits
+	 * at its consistent point (#commitHeld()); otherwise it rejects while
+	 * they are mounted.
 	 */
 	snapshot(opts: SnapshotOptions = {}): Promise<KernelSnapshot> {
 		if (this.#result) return Promise.reject(new Error(`snapshot: the kernel has exited (${this.#result.reason})`));
-		const why = this.#mounts.snapshotBlocker();
-		if (why) return Promise.reject(new Error(`snapshot: ${why}`));
 		const { commit, hold } = opts;
+		const why = this.#mounts.snapshotBlocker(!!commit);
+		if (why) return Promise.reject(new Error(`snapshot: ${why}`));
 		if (commit !== undefined && typeof commit !== "function") return Promise.reject(new TypeError("snapshot: commit must be a function"));
 		if (hold !== undefined && (typeof hold !== "function" || !commit)) return Promise.reject(new TypeError("snapshot: hold must be a function, and needs commit"));
 		const id = this.#nextSync++;
@@ -884,10 +1075,26 @@ export class WorkerKernel implements KernelHandle {
 	 * point with `snap`; run the commit here and tell the worker how it went.
 	 * The worker's timeout (commitTimeoutMs) may give the snapshot up first:
 	 * its "snapshot-result" then aborts the signal.
+	 *
+	 * Host file systems are saved here, as VsockDevice.saveState() does inline:
+	 * their 9p servers run on this thread. The guest's side is at the
+	 * consistent point; this side is too unless a request is unanswered
+	 * (snapshotBusy()) or packets for the guest are still on the way to the
+	 * worker (vsockIn: those it had delivered). Then the commit fails and the
+	 * kernel goes on, as with a busy snapshot point inline.
 	 */
-	#commitHeld(id: number, snap: KernelSnapshot): void {
+	#commitHeld(id: number, snap: KernelSnapshot, vsockIn: number): void {
 		const w = this.#snapshots.get(id);
 		if (!w?.commit) return;
+		if (this.#mounts.mounts.size) {
+			const busy = vsockIn !== this.#vsockSent ? `${this.#vsockSent - vsockIn} vsock packets are on the way to the guest` : this.#mounts.snapshotBusy();
+			if (busy) {
+				if (!this.#result) this.#endpoint.post({ t: "snapshot-commit", id, ok: false, error: `host file systems: ${busy}` });
+				return;
+			}
+			const mounts = this.#mounts.save();
+			if (mounts && snap.devices.vsock) snap.devices.vsock = { ...snap.devices.vsock, mounts };
+		}
 		w.held = snap;
 		const abort = (w.abort = new AbortController());
 		void Promise.resolve().then(() => w.commit!(snap, abort.signal)).then(() => {
@@ -946,16 +1153,17 @@ export class WorkerKernel implements KernelHandle {
 	}
 
 	/**
-	 * Stop disk `index` (a CowDisk with a store) saving: the worker detaches
-	 * it, waits for the save in flight and closes its store, so this thread
-	 * may then replace or clear the store (the guest's later writes stay in
-	 * the worker's memory). Rejects if the kernel has exited.
+	 * Stop disk `index` (a CowDisk with a store, or an OpfsDisk) saving: the
+	 * worker detaches it, waits for the save in flight and closes its store,
+	 * so this thread may then replace or clear the store (the guest's later
+	 * writes stay in the worker's memory; on an OpfsDisk they fail). Rejects
+	 * if the kernel has exited.
 	 */
 	async detachDisk(index: number): Promise<void> {
 		await this.#diskOp(index, "detach");
 	}
 
-	/** Disk `index`'s current content as a kwsparse image in parts (CowDisk.exportParts(); gzipBlob() compresses them). */
+	/** Disk `index`'s current content as a kwsparse image in parts (CowDisk or OpfsDisk exportParts(); gzipBlob() compresses them). */
 	exportDisk(index: number): Promise<{ size: number; blocks: number; parts: BlobPart[] }> {
 		return this.#diskOp(index, "export") as Promise<{ size: number; blocks: number; parts: BlobPart[] }>;
 	}
@@ -974,7 +1182,7 @@ export class WorkerKernel implements KernelHandle {
 	stats(): InstanceStats {
 		const s = this.#stats!;
 		const vsock: VsockStats | undefined = this.#vsock ? { ...this.#vsock.stats } : undefined;
-		return { ...s, vsock, shm: this.#shm?.stats, uptimeMs: this.#result || !s.uptimeMs ? s.uptimeMs : s.uptimeMs + performance.now() - this.#statsAt };
+		return { ...s, vsock, shm: this.#shm?.stats, serial: this.#serial?.stats, bluetooth: this.#bluetooth?.stats, usb: this.#usb?.stats, uptimeMs: this.#result || !s.uptimeMs ? s.uptimeMs : s.uptimeMs + performance.now() - this.#statsAt };
 	}
 }
 
@@ -987,7 +1195,7 @@ export class WorkerKernel implements KernelHandle {
  * on 2026-11-14 (.agents/js.md, Worker mode), compiling here started the
  * kernel about 20 ms sooner on Node.
  */
-export async function createKernelInWorker(platform: Platform, opts: CreateKernelOptions & { compileInWorker?: boolean; shared?: boolean; transferRestore?: boolean }, progress: (p: BootProgress) => void, gpu?: GpuRenderer): Promise<WorkerKernel> {
+export async function createKernelInWorker(platform: Platform, opts: CreateKernelOptions & { compileInWorker?: boolean; shared?: boolean; transferRestore?: boolean }, progress: (p: BootProgress) => void, gpu?: GpuRenderer, mounts: ReturnType<typeof parseMounts> = [], cameraStore?: CameraFrameStore): Promise<WorkerKernel> {
 	const { signal } = opts;
 	const src = opts.kernel ?? platform.defaultKernel();
 	const compileHere = !opts.compileInWorker && !(src instanceof WebAssembly.Module);
@@ -1001,13 +1209,31 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	const soundObj = typeof opts.sound === "object" ? opts.sound : undefined;
 	const soundRing = shared && soundObj && (soundObj.onChunk || soundObj.onRing) ? createSoundRing() : undefined;
 	if (soundObj?.onRing && !soundObj.onChunk && !soundRing) log("[sound] onRing needs shared memory, and the sink has no onChunk: no PCM is delivered");
+	const soundInObj = typeof opts.soundIn === "object" ? opts.soundIn : undefined;
+	const soundInRing = shared && soundInObj && (soundInObj.read || soundInObj.onRing) ? createSoundInRing() : undefined;
+	if (soundInObj?.onRing && !soundInObj.read && !soundInRing) log("[sound] the capture source has only onRing, which needs shared memory: the guest records silence");
+	const cameraFrames = shared && typeof opts.camera === "object" && opts.camera.read ? createCameraFrames() : undefined;
+	// (the source's compressed formats, read after createKernel awaited its prepare(); the worker's kernel offers them)
+	const cameraCodecs = typeof opts.camera === "object" ? cameraSourceCodecs(opts.camera) : [];
+	const cameraChunks = shared && cameraCodecs.length ? createChunkRing() : undefined;
 	const endpoint = platform.spawnWorker!();
 	const vm = new WorkerKernel(endpoint, {
 		onOutput: opts.onOutput, onProgress: progress, log, onDiskError: opts.onDiskError,
-		display: opts.display ?? (opts.gpu ? true : undefined), onDisplay: opts.onDisplay, onInput: opts.onInput, sound: opts.sound, soundRing, vsock: opts.vsock ?? true, shm: opts.shm, shared,
+		display: opts.display ?? (opts.gpu ? true : undefined), onDisplay: opts.onDisplay, onInput: opts.onInput, sound: opts.sound, soundRing, soundIn: opts.soundIn, soundInRing, camera: opts.camera, cameraFrames, cameraStore, cameraChunks, vsock: opts.vsock ?? true, shm: opts.shm, serial: opts.serial, bluetooth: opts.bluetooth, usb: opts.usb, shared,
 		console: consoleRing, gpu,
 	});
+	// A snapshot's host file systems are served here again before the worker resumes the kernel.
+	let vsockKeep: string[] | undefined;
+	if (opts.restore?.devices?.vsock?.mounts?.mounts.length) {
+		try {
+			vsockKeep = await vm.restoreMounts(opts.restore, mounts);
+		} catch (e) {
+			vm.abandon((e as Error)?.message ?? String(e));
+			throw new BootError("boot", `snapshot: host file systems: ${(e as Error)?.message ?? e}`, { cause: e });
+		}
+	}
 	let spec: WorkerBootSpec, transfer: ArrayBuffer[];
+	let tailscale: TailscaleClient | undefined;
 	try {
 		let kernel: WorkerSource | WebAssembly.Module, kernelTransfer: ArrayBuffer[] = [], compileMs: number | undefined;
 		if (compileHere) {
@@ -1027,8 +1253,15 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			: toWorkerDisks([typeof opts.distro === "string" || opts.distro instanceof URL
 				? distroSpecOf(opts.distro, platform.distroSpec) : readOnlySpec(opts.distro as DiskSpec)], platform)[0][0];
 		const [restore, restoreTransfer] = toWorkerRestore(opts.restore, !!opts.transferRestore);
+		// net.tailscale: the node runs here; the worker's NetStack passes its packets (attachTailscale()).
+		let net = opts.net as NetSpec | undefined;
+		if (net?.tailscale) {
+			tailscale = await startTailscale(platform.tailscale, net.tailscale, opts.onTailscale, log);
+			net = { ...net };
+			delete net.tailscale;
+		}
 		spec = {
-			kernel, initrd, disks, distro, net: opts.net as NetSpec | undefined,
+			kernel, initrd, disks, distro, net, netTunnel: tailscale?.tunnelConfig(),
 			cmdline: opts.cmdline,
 			memoryMiB: opts.memoryMiB ?? platform.defaultMemoryMiB?.() ?? 2048,
 			memoryFallbackMiB: opts.memoryFallbackMiB ?? platform.defaultMemoryFallbackMiB,
@@ -1040,16 +1273,23 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			compileMs,
 			display: vm.bootDisplay,
 			sound: opts.sound ? { rate: soundObj?.rate, chunks: Boolean(soundObj?.onChunk && !(soundRing && soundObj?.onRing)), ...(soundRing && { ring: soundRing }) } : false,
+			soundIn: opts.soundIn ? { ...(soundInRing && { ring: soundInRing }) } : false,
+			camera: opts.camera ? { ...(cameraFrames && { frames: cameraFrames }), ...(cameraCodecs.length && { compressed: cameraCodecs }), ...(cameraChunks && { chunks: cameraChunks }) } : false,
 			vsock: !!(opts.vsock ?? true),
 			shm: !!opts.shm,
+			serial: serialPorts(opts.serial) || undefined,
+			bluetooth: !!opts.bluetooth || undefined,
+			usb: usbPorts(opts.usb) || undefined,
 			gpu: gpu ? "virgl" : !!opts.gpu,
 			shared,
 			console: consoleRing,
 			restore,
+			vsockKeep,
 			profile: opts.profile === true ? {} : opts.profile || undefined,
 		};
 		transfer = [...kernelTransfer, ...initrdTransfer, ...diskTransfer, ...restoreTransfer];
 	} catch (e) {
+		void tailscale?.close();
 		vm.abandon((e as Error)?.message ?? String(e));
 		throw e;
 	}
@@ -1064,6 +1304,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 		// An engine that cannot post a WebAssembly.Module to a worker: let the worker load the kernel.
 		const retry = compileHere && (typeof src === "string" || src instanceof URL || src instanceof ArrayBuffer || ArrayBuffer.isView(src));
 		if (!retry) {
+			void tailscale?.close();
 			vm.abandon((e as Error)?.message ?? String(e));
 			throw new BootError("support", `cannot send the kernel to the worker: ${(e as Error)?.message ?? e}`, { cause: e });
 		}
@@ -1072,10 +1313,12 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			const [kernel, kernelTransfer] = await toWorkerSource(src, platform, "kernel", progress, signal);
 			endpoint.post({ t: "boot", spec: { ...spec, kernel, compileMs: undefined } }, [...transfer, ...kernelTransfer]);
 		} catch (e2) {
+			void tailscale?.close();
 			vm.abandon((e2 as Error)?.message ?? String(e2));
 			throw e2;
 		}
 	}
+	if (tailscale) vm.attachTailscale(tailscale, (opts.net as NetSpec).tailscale?.guestAddress !== false);
 	await vm.started;
 	return vm;
 }

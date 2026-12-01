@@ -22,3 +22,15 @@ fi
 if [ -c /dev/dri/renderD128 ] && ! ls /usr/lib/*-linux-gnu/libEGL.so.1 >/dev/null 2>&1; then
 	echo "chromium: no Mesa EGL, so no GPU rendering; for it: sudo apt-get install libegl1 libegl-mesa0" >&2
 fi
+# VA-API video decode (kwva, or Mesa's virtio_gpu driver) on guest GL's render
+# node. Chromium's own scan of DRM devices skips this non-PCI one, which it
+# otherwise finds only through Ozone Wayland's linux-dmabuf device, so name it.
+# Only where libva's DRM backend (libva-drm2, which chromium dlopens but does
+# not depend on) is installed, and not where the flags already name a device
+# (the command line's own flag comes after these, so it wins).
+if [ -c /dev/dri/renderD128 ] && ls /usr/lib/*-linux-gnu/libva-drm.so.2 >/dev/null 2>&1; then
+	case " $CHROMIUM_FLAGS " in
+	*" --hardware-video-device-path="*) ;;
+	*) CHROMIUM_FLAGS="$CHROMIUM_FLAGS --hardware-video-device-path=/dev/dri/renderD128" ;;
+	esac
+fi

@@ -107,6 +107,15 @@ function search(sa, a, b, bi, lo, hi) {
 	return x > y ? [x, sa[lo]] : [y, sa[hi]];
 }
 
+// A new match ends the current one when it is longer by 8 bytes (bsdiff's
+// rule), or by FAR_GAIN when it is more than FAR bytes away from where the
+// current one continues: new code otherwise becomes tens of thousands of
+// short copies from unrelated places, each a seek that a compressor cannot
+// predict, where the same bytes as new bytes compress better (the SMP
+// patch with the Kubernetes options: 1.51 MB gzip with 8, 1.30 with 32;
+// 2026-11-30).
+const FAR = 4096, FAR_GAIN = 32;
+
 /** bsdiff-style diff: { ctrl: [add, copy, seek][], diff: Uint8Array, extra: Uint8Array }. */
 export function diff(a, b) {
 	const sa = suffixArray(a);
@@ -122,7 +131,7 @@ export function diff(a, b) {
 			[len, pos] = search(sa, a, b, scan, 0, n);
 			for (; scsc < scan + len; scsc++)
 				if (scsc + lastoffset < n && a[scsc + lastoffset] === b[scsc]) oldscore++;
-			if ((len === oldscore && len !== 0) || len > oldscore + 8) break;
+			if ((len === oldscore && len !== 0) || len > oldscore + (Math.abs(pos - scan - lastoffset) <= FAR ? 8 : FAR_GAIN)) break;
 			if (scan + lastoffset < n && a[scan + lastoffset] === b[scan]) oldscore--;
 		}
 		if (len !== oldscore || scan === m) {

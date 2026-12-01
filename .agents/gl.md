@@ -55,6 +55,7 @@ renderbuffers, which cannot be sampled (patch 17).
 | `test/gl/vtest-check.sh` | the check suite on this host; see Testing |
 | `test/gl/bridge-check.sh` | the same suite with every byte through the page in headless Chromium; `--wasm` against the wasm renderer |
 | `test/gl/kwgl-state.c` | the stale-state check run by `vtest-check.sh state` (surfaceless EGL clients taking turns) |
+| `test/gl/kwgl-ubo12.c` | `vtest-check.sh ubo12`: a GLES 3 context, twelve uniform blocks in each stage, each from its own buffer (patch 21) |
 | `js/core/gl.ts`, `gl-stream.ts` | the SDK's host side: `createKernel({ gl })`, `GlHost` (`vm.gl`), `StreamHost`; see unkernel |
 | `js/core/gl-gpu.ts` | virtio-gpu 3D: `VirglGpuBackend` (device side), `GpuRenderer` (`vm.gl.gpu`); see The DRM path |
 | `test/gl/drm-page.js`, `drm.html`, `test/gpu/prime.c`, `test/gpu/window-image.c`, `test/gpu/int-attrib.c`, `test/gpu/msaa.c`, `test/gpu/feedback.c` | `unkernel-check.mjs --drm`: the DRM path in headless Chromium |
@@ -219,6 +220,26 @@ In order, each with its reason in the commit message:
     (2026-11-24). Not handled: a shadow sampler without a depth texture
     (or the reverse), a blit within one image and a vertex buffer too
     small for a draw; WebGL drops such a call (patch 19).
+21. the system values as plain uniforms on a host with exactly 12 uniform
+    blocks per stage (`vrend_state.plain_sysval_uniforms`, an emscripten
+    host; by Niklas Olsson): vrend keeps one block per stage for its
+    VirglBlock (clip planes, polygon stipple, `winsys_adjust_y`, the alpha
+    reference, the draw id base), so the caps gave the guest 12 blocks
+    with the default constant buffer, 11 uniform buffers, and Mesa needs
+    12 for GLES 3.0: on WebGL2 over ANGLE's D3D11 backend (Chrome on
+    Windows: 12 per stage, 24 combined and bindings) the guest got
+    OpenGL ES 2.0. When 24 blocks and bindings fit and the uniform
+    component limits keep the GLES 3.0 minimums (1024 vertex, 896
+    fragment) after the system values' share (176 components, which the
+    caps' constant buffer sizes leave out), the shaders declare them as
+    plain uniforms, set per program when they change (the program's
+    cookie), and the caps give 13 blocks. SwiftShader has 14 per stage, so
+    the patch is off on it; `bridge-check.sh --wasm --ubo 12` has the
+    page cap the limits (`?ubo=12`) and `test/gl/kwgl-ubo12.c` (test
+    `ubo12`) draws with twelve blocks in each stage, each from its own
+    buffer. Without the patch, under the cap: `info` ES 2.0, `ubo12` no
+    GLES 3 config; with it the whole suite passes, and `state`'s frames
+    equal those of a run without the cap (2026-11-28).
 
 ## Single GL context
 
@@ -1140,6 +1161,7 @@ node gl/wasm/test/check.mjs                  # the module alone, a few s
 test/gl/bridge-check.sh --wasm               # the suite on the wasm renderer, about 5 min
 test/gl/bridge-check.sh --wasm --keep state  # one test, keep the logs and frames
 test/gl/bridge-check.sh --wasm --strict-waits es2  # busy waits as vtest answers them
+test/gl/bridge-check.sh --wasm --ubo 12      # the suite with WebGL2's uniform block limits capped as on D3D11 (patch 21)
 test/gl/bridge-check.sh --single             # the suite through the page to the native server
 test/gl/vtest-check.sh --single              # the native server alone, about 2 min
 test/gl/vtest-check.sh --fork                # a server process per client
@@ -1199,7 +1221,9 @@ a second page with a fresh wasm renderer; it covers texture units and
 samplers, uniform buffers, blend, colour mask, depth, stencil, cull, polygon
 offset, scissor, viewport and depth range, vertex attribute enables, an
 occlusion query open across turns, 3D mipmaps through the GL blitter, and
-two contexts in one client). The screenshot tests only know that something
+two contexts in one client), `ubo12` (`kwgl-ubo12.c`: a surfaceless
+GLES 3 context, twelve uniform blocks in each stage, each its own buffer,
+two draws that must read every one). The screenshot tests only know that something
 was drawn: look at the frames. With `--wasm` the page's log (the renderer's
 stderr included) must have no unexpected line; `--glcheck` logs every
 WebGL call that raises an error and `--glcount` the most frequent calls
@@ -1226,6 +1250,7 @@ Results (2026-11-21, the series of Patches):
 | `unkernel-check.mjs --drm --lose` (inline, `--worker`), `page-check.mjs --lose`, `test/wland/page-check.mjs --built --gpu`'s loss case | pass (2026-11-22); Context loss |
 | `unkernel-check.mjs --drm --skip c` (inline) with multisampling (m, patch 17) | all pass (2026-11-22) |
 | `unkernel-check.mjs --drm --skip c` (inline) with texture units (t, patch 20) | all 15 pass, no WebGL error (2026-11-24) |
+| `bridge-check.sh --wasm`, `--wasm --ubo 12`, `vtest-check.sh --single` with `ubo12` (patch 21) | all pass, logs clean (2026-11-28) |
 | `unkernel-check.mjs --drm --skip a,b,c,d,e,g,h` (step r) and `page-check.mjs --no-apt` (R), inline and worker mode | all pass (2026-11-22); Display size |
 
 Workloads that need no window system of ours (so nothing waits on wland):

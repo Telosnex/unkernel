@@ -16,8 +16,9 @@
 //                                 the guest GL renderer (gl/wasm/build.sh; UNKERNEL_GL=dir
 //                                 takes another build): the web entry finds it with
 //                                 new URL("./virgl.mjs", import.meta.url) and imports it
-//                                 only for createKernel({ gl }); virgl.mjs finds virgl.wasm
-//                                 next to itself
+//                                 only for createKernel({ gl }), and names virgl.wasm the
+//                                 same way (so bundlers emit it) for virgl.mjs's locateFile;
+//                                 virgl.mjs alone (gl.module) finds virgl.wasm next to itself
 //   vendor/build/vk/kwvk-naga.wasm -> dist/kwvk-naga.wasm
 //                                 the guest Vulkan renderer's SPIR-V translator (vk/naga;
 //                                 UNKERNEL_VK=file takes another): the web entry finds it
@@ -34,6 +35,10 @@
 //   js/web/web-cpu-entry.ts       the same in browsers, inlined as a Blob URL where
 //                                 js/web/cpu.ts starts it: in the web entry and inside
 //                                 the web kernel worker (WORKERS)
+//   js/core/tailscale/            the Tailscale client (net.tailscale): a chunk of its own
+//                                 that only a dynamic import reaches (core/tailscale-load.ts,
+//                                 from the entries' platforms); no entry, statically
+//                                 imported chunk or kernel worker may carry it (TAILSCALE_MARKS)
 //   js/node/wasi-entry.ts         a guest WASI program's worker (serveWasiPrograms()), on
 //   js/web/web-wasi-entry.ts      Node and in browsers, inlined where js/node/wasi.ts and
 //                                 js/web/wasi.ts start it, in the Node entries and the web
@@ -78,6 +83,9 @@ const WORKERS: WorkerSpec[] = [
 	{ name: "webcpu", starter: "js/web/cpu.ts", entry: "js/web/web-cpu-entry.ts", platform: "browser", wrap: (s: string) => `inlineCpuUrl(${s})`, entries: ["web.mjs"] },
 	{ name: "web", starter: "js/web/worker.ts", entry: "js/web/web-worker-entry.ts", platform: "browser", wrap: (s: string) => `inlineWorkerUrl(${s})`, entries: ["web.mjs"], nested: ["webcpu"] },
 ];
+/** Strings only the Tailscale client holds (control-noise.ts, wireguard.ts): where one is, its implementation is. */
+const TAILSCALE_MARKS = ["Noise_IK_25519_ChaChaPoly_BLAKE2s", "WireGuard v1 zx2c4 Jason@zx2c4.com"];
+
 /** Starts every inlined worker string (WORKER_MARK + name + "*" + "/"); the end hook looks for it. */
 const WORKER_MARK = "/*unkernel-worker:";
 const workerMark = (name: string) => `${WORKER_MARK}${name}*/`;
@@ -258,16 +266,46 @@ export default defineBuildConfig({
 					throw new Error(`dist/${entry} does not locate the package root (fetchDistro) from itself`);
 			}
 			const chunks = await readdir(path.join(dist, "_chunks")).catch(() => []);
+			const codes = new Map<string, string>();
+			for (const f of [...(await readdir(dist)), ...chunks.map((c) => `_chunks/${c}`)].filter((f) => f.endsWith(".mjs")))
+				codes.set(f, await readFile(path.join(dist, f), "utf8"));
 			for (const c of chunks.filter((f) => f.endsWith(".mjs"))) {
 				const code = await readFile(path.join(dist, "_chunks", c), "utf8");
-				if (code.includes(`new URL("./unkernel.wasm"`) || code.includes(`new URL("./virgl.mjs"`) || code.includes(`new URL("..", import.meta.url)`))
-					throw new Error(`dist/_chunks/${c} resolves unkernel.wasm, virgl.mjs or the package root itself (would resolve inside _chunks/)`);
+				if (code.includes(`new URL("./unkernel.wasm"`) || code.includes(`new URL("./virgl.mjs"`) || code.includes(`new URL("./virgl.wasm"`) || code.includes(`new URL("..", import.meta.url)`))
+					throw new Error(`dist/_chunks/${c} resolves unkernel.wasm, virgl.mjs, virgl.wasm or the package root itself (would resolve inside _chunks/)`);
 			}
+			// The Tailscale client loads only for net.tailscale: no entry, no chunk an entry imports
+			// statically and no inlined worker holds it, and the chunk that does is imported dynamically.
+			const staticReach = async (entry: string) => {
+				const seen = new Set<string>();
+				const visit = async (file: string): Promise<void> => {
+					if (seen.has(file)) return;
+					seen.add(file);
+					const code = withoutWorkerStrings(await readFile(path.join(dist, file), "utf8"));
+					for (const m of code.matchAll(/\b(?:import|export)\b[^;()]*?\bfrom\s*["'](\.[^"']+)["']|\bimport\s*["'](\.[^"']+)["']/g))
+						await visit(path.join(path.dirname(file), m[1] ?? m[2]!));
+				};
+				await visit(entry);
+				return seen;
+			};
+			const tsChunks: string[] = [];
+			for (const f of [...(await readdir(dist)), ...chunks.map((c) => `_chunks/${c}`)].filter((f) => f.endsWith(".mjs")))
+				if (TAILSCALE_MARKS.some((m) => code(f).includes(m))) tsChunks.push(f);
+			function code(f: string): string { return codes.get(f)!; }
+			if (!tsChunks.length) throw new Error("no dist file holds the Tailscale client (TAILSCALE_MARKS)");
+			for (const entry of ["node.mjs", "web.mjs", "cli.mjs"])
+				for (const f of await staticReach(entry))
+					if (tsChunks.includes(f)) throw new Error(`dist/${entry} reaches the Tailscale client (dist/${f}) statically, or one of its kernel workers holds it; it must load only for net.tailscale (a dynamic import)`);
+			if (!tsChunks.every((f) => f.startsWith("_chunks/")) || ![...codes.values()].some((c) => tsChunks.some((f) => c.includes(`import("./${path.basename(f)}")`))))
+				throw new Error(`the Tailscale client (${tsChunks.join(", ")}) is not a chunk loaded by a dynamic import`);
 			// The GL renderer: located by the web entry itself, never loaded by an entry
-			// until createKernel({ gl }) asks for it (a dynamic import of that URL), and
-			// virgl.mjs finds virgl.wasm next to itself.
+			// until createKernel({ gl }) asks for it (a dynamic import of that URL). The
+			// web entry names virgl.wasm too, so that a bundler that copies virgl.mjs as an
+			// asset emits virgl.wasm as well; virgl.mjs alone (gl.module) finds it next to itself.
 			if (!web.files.get("web.mjs")!.includes(`new URL("./virgl.mjs", import.meta.url)`))
 				throw new Error("dist/web.mjs does not locate virgl.mjs next to itself");
+			if (!web.files.get("web.mjs")!.includes(`new URL("./virgl.wasm", import.meta.url)`))
+				throw new Error("dist/web.mjs does not locate virgl.wasm next to itself (bundlers would not emit it)");
 			for (const entry of ["node.mjs", "web.mjs", "cli.mjs"])
 				for (const [file] of (await reach(entry)).files)
 					if (GL_FILES.includes(path.basename(file))) throw new Error(`dist/${entry} imports ${file} statically; the GL renderer must load only for createKernel({ gl })`);
@@ -278,7 +316,7 @@ export default defineBuildConfig({
 				const mod = await import(`${pathToFileURL(path.join(dist, entry)).href}?check=${Date.now()}`);
 				if (typeof mod.createKernel !== "function") throw new Error(`dist/${entry} has no createKernel export`);
 			}
-			console.log(`unkernel: dist/unkernel.wasm and the GL renderer (virgl.mjs, virgl.wasm) copied; web entry is free of Node imports; kernel, CPU and WASI program workers inlined; entries link; ${chunks.length} shared chunk(s)`);
+			console.log(`unkernel: dist/unkernel.wasm and the GL renderer (virgl.mjs, virgl.wasm) copied; web entry is free of Node imports; kernel, CPU and WASI program workers inlined; the Tailscale client only in its dynamic chunk; entries link; ${chunks.length} shared chunk(s)`);
 		},
 	},
 });

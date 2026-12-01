@@ -138,6 +138,7 @@ static int failures;
 #ifdef __aarch64__
 #include <setjmp.h>
 #include <sys/auxv.h>
+#include <linux/fb.h>
 #include <linux/futex.h>
 #include <poll.h>
 #include <sys/epoll.h>
@@ -2651,6 +2652,37 @@ static void *ua_wakeop(void *arg)
 }
 
 /*
+ * Aligned get_user() and put_user() must be single accesses. The flipper
+ * (on another CPU when there is one) stores 0x5a5a0000 and 0x00005a5a to
+ * ua_flip, so only a torn read of it is 0 or 0x5a5a5a5a (the values
+ * FUTEX_WAIT is asked to wait for), and ~0 to ua_cpu_word, so only a torn
+ * mix of that and getcpu()'s put_user() of a CPU number is neither.
+ */
+#define UA_TEAR_ITERS 20000
+static unsigned ua_flip, ua_cpu_word, ua_online;
+static int ua_flip_stop, ua_cpu_torn;
+
+static int ua_cpu_bad(unsigned c)
+{
+	return c != ~0u && c >= ua_online;
+}
+
+static void *ua_flipper(void *arg)
+{
+	unsigned long mask = 1UL << (long)arg;
+
+	syscall(SYS_sched_setaffinity, 0, sizeof(mask), &mask);
+	while (!__atomic_load_n(&ua_flip_stop, __ATOMIC_RELAXED)) {
+		__atomic_store_n(&ua_flip, 0x5a5a0000u, __ATOMIC_RELAXED);
+		__atomic_store_n(&ua_flip, 0x00005a5au, __ATOMIC_RELAXED);
+		if (ua_cpu_bad(__atomic_load_n(&ua_cpu_word, __ATOMIC_RELAXED)))
+			__atomic_fetch_add(&ua_cpu_torn, 1, __ATOMIC_RELAXED);
+		__atomic_store_n(&ua_cpu_word, ~0u, __ATOMIC_RELAXED);
+	}
+	return NULL;
+}
+
+/*
  * The user address space is 48 bits (four page-table levels): a reservation
  * larger than 39 bits fits, and a page in the upper half is reached by user
  * code (kwemu's walk) and by the kernel (the uaccess walk).
@@ -2759,6 +2791,77 @@ static void uaccess_checks(void)
 	}
 	CHECK(sum == 2 * 2 * UA_ITERS, "uaccess: FUTEX_WAKE_OP add beside atomic adds on %s CPU: %u, want %u",
 	      online > 1 ? "another" : "the same", sum, 2 * 2 * UA_ITERS);
+
+	/* 3. Aligned get_user() and put_user() beside another CPU's stores. */
+	{
+		struct timespec ts = { 0, 1000000 };
+		unsigned long mask0 = 1, all = online >= 64 ? ~0UL : (1UL << online) - 1;
+		int get_torn = 0, made;
+		pthread_t fl;
+
+		ua_online = online;
+		ua_flip = 0x5a5a0000u;
+		ua_cpu_word = ~0u;
+		ua_flip_stop = 0;
+		ua_cpu_torn = 0;
+		syscall(SYS_sched_setaffinity, 0, sizeof(mask0), &mask0);
+		made = !pthread_create(&fl, NULL, ua_flipper, (void *)(long)(online > 1));
+		for (i = 0; made && i < UA_TEAR_ITERS; i++) {
+			unsigned want = (i & 1) ? 0x5a5a5a5au : 0;
+
+			if (syscall(SYS_futex, &ua_flip, FUTEX_WAIT_PRIVATE, want, &ts, NULL, 0) != -1 ||
+			    errno != EAGAIN)
+				get_torn++;
+			if (syscall(SYS_getcpu, &ua_cpu_word, NULL, NULL) ||
+			    ua_cpu_bad(__atomic_load_n(&ua_cpu_word, __ATOMIC_RELAXED)))
+				__atomic_fetch_add(&ua_cpu_torn, 1, __ATOMIC_RELAXED);
+		}
+		__atomic_store_n(&ua_flip_stop, 1, __ATOMIC_RELAXED);
+		if (made)
+			pthread_join(fl, NULL);
+		syscall(SYS_sched_setaffinity, 0, sizeof(all), &all);
+		CHECK(made && !get_torn && !ua_cpu_torn,
+		      "uaccess: aligned get_user (FUTEX_WAIT) and put_user (getcpu) beside stores on %s CPU: "
+		      "%d and %d torn in %d rounds",
+		      online > 1 ? "another" : "the same", get_torn, ua_cpu_torn, UA_TEAR_ITERS);
+	}
+
+	/*
+	 * 4. The same paths fault an untouched page in, fail with EFAULT where
+	 * the page may not be accessed, and an unaligned put_user() across a
+	 * page boundary writes both pages.
+	 */
+	{
+		char *pg = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		unsigned fresh = ~0u, cross = ~0u;
+		int fresh_ok = 0, wait_fresh = 0, ro = 0, none = 0, cross_ok = 0;
+
+		if (pg != MAP_FAILED) {
+			/* Page 0 untouched: get_user reads 0, then put_user writes it. */
+			wait_fresh = syscall(SYS_futex, (unsigned *)pg, FUTEX_WAIT_PRIVATE, 1, NULL, NULL, 0) == -1 &&
+				     errno == EAGAIN;
+			fresh_ok = !syscall(SYS_getcpu, (unsigned *)(pg + 64), NULL, NULL) &&
+				   (fresh = *(unsigned *)(pg + 64)) < (unsigned)online;
+			/* Bytes 4094..4097 of page 1: across pages 1 and 2. */
+			memset(pg + 4096 + 4092, 0xff, 8);
+			if (!syscall(SYS_getcpu, (unsigned *)(pg + 4096 + 4094), NULL, NULL)) {
+				memcpy(&cross, pg + 4096 + 4094, sizeof(cross));
+				cross_ok = cross < (unsigned)online && pg[4096 + 4093] == (char)0xff &&
+					   pg[4096 + 4098] == (char)0xff;
+			}
+			mprotect(pg + 4096, 4096, PROT_READ);
+			ro = syscall(SYS_getcpu, (unsigned *)(pg + 4096), NULL, NULL) == -1 && errno == EFAULT;
+			mprotect(pg + 2 * 4096, 4096, PROT_NONE);
+			none = syscall(SYS_futex, (unsigned *)(pg + 2 * 4096), FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0) == -1 &&
+			       errno == EFAULT;
+			munmap(pg, 3 * 4096);
+		}
+		CHECK(fresh_ok && wait_fresh && cross_ok && ro && none,
+		      "uaccess: get_user/put_user fault in an untouched page: get %s, put %s (cpu %u); unaligned put_user "
+		      "across pages %s (cpu %u); EFAULT: put_user to read-only %s, get_user from PROT_NONE %s",
+		      wait_fresh ? "ok" : "BAD", fresh_ok ? "ok" : "BAD", fresh, cross_ok ? "ok" : "BAD", cross,
+		      ro ? "ok" : "BAD", none ? "ok" : "BAD");
+	}
 }
 
 /*
@@ -2880,6 +2983,23 @@ static void ninep_checks(void)
 		close(fd);
 	buf[n > 0 ? n : 0] = 0;
 	CHECK(strstr(buf, "\t9p\n") != NULL, "9p: file system type %s", strstr(buf, "\t9p\n") ? "registered" : "MISSING from /proc/filesystems");
+}
+
+/*
+ * kwcam (VIDEO_KWCAM in kw_defconfig, which selects VIDEO_DEV): the V4L2
+ * core registers its character major whether or not the host has a camera
+ * (kwcam's /dev/video0 is there only with one: the SDK's camera option).
+ */
+static void camera_checks(void)
+{
+	char buf[4096];
+	int fd = open("/proc/devices", O_RDONLY), n;
+
+	n = fd < 0 ? -1 : read(fd, buf, sizeof(buf) - 1);
+	if (fd >= 0)
+		close(fd);
+	buf[n > 0 ? n : 0] = 0;
+	CHECK(strstr(buf, " video4linux\n") != NULL, "camera: V4L2 %s", strstr(buf, " video4linux\n") ? "registered" : "MISSING from /proc/devices");
 }
 
 /* From the kernel's include/uapi/linux/kwshm.h. */
@@ -3008,12 +3128,105 @@ static int open_err(const char *path)
 }
 
 /*
+ * An mmap of /dev/fb0 racing mode changes (FBIOPUT_VSCREENINFO) from
+ * another thread, on another CPU when there is one: every mapping must be
+ * of the buffer the device has now (a tag stored through it reads back with
+ * pread()), and a mode change must fail with EBUSY while it exists.
+ */
+#define FB_RACE_MAPS 200
+static struct {
+	int fd, ready, stop, changes, bad;
+} fb_race;
+
+static void *fb_mode_changer(void *arg)
+{
+	unsigned long mask = 1UL << (long)arg;
+	struct fb_var_screeninfo var;
+	int step = 0;
+
+	syscall(SYS_sched_setaffinity, 0, sizeof(mask), &mask);
+	if (ioctl(fb_race.fd, FBIOGET_VSCREENINFO, &var)) {
+		__atomic_fetch_add(&fb_race.bad, 1, __ATOMIC_RELAXED);
+		__atomic_store_n(&fb_race.ready, 1, __ATOMIC_RELEASE);
+		return NULL;
+	}
+	__atomic_store_n(&fb_race.ready, 1, __ATOMIC_RELEASE);
+	while (!__atomic_load_n(&fb_race.stop, __ATOMIC_ACQUIRE)) {
+		struct fb_var_screeninfo v = var;
+
+		v.xres = v.xres_virtual = (step & 1) ? 320 : 256;
+		v.yres = v.yres_virtual = (step & 1) ? 240 : 192;
+		step++;
+		if (!ioctl(fb_race.fd, FBIOPUT_VSCREENINFO, &v))
+			__atomic_fetch_add(&fb_race.changes, 1, __ATOMIC_RELAXED);
+		else if (errno != EBUSY)
+			__atomic_fetch_add(&fb_race.bad, 1, __ATOMIC_RELAXED);
+		if (!(long)arg)
+			sched_yield();
+	}
+	return NULL;
+}
+
+static void fb_race_check(const char *node)
+{
+	long online = sysconf(_SC_NPROCESSORS_ONLN);
+	unsigned long mask0 = 1, all = online >= 64 ? ~0UL : (1UL << online) - 1;
+	struct fb_var_screeninfo orig;
+	int maps = 0, stale = 0, allowed = 0, started, i;
+	pthread_t th;
+
+	memset(&fb_race, 0, sizeof(fb_race));
+	fb_race.fd = open(node, O_RDWR);
+	if (fb_race.fd < 0 || ioctl(fb_race.fd, FBIOGET_VSCREENINFO, &orig)) {
+		CHECK(0, "kwfb: mmap racing mode changes: open or FBIOGET_VSCREENINFO: %s", strerror(errno));
+		if (fb_race.fd >= 0)
+			close(fb_race.fd);
+		return;
+	}
+	syscall(SYS_sched_setaffinity, 0, sizeof(mask0), &mask0);
+	started = !pthread_create(&th, NULL, fb_mode_changer, (void *)(long)(online > 1));
+	while (started && !__atomic_load_n(&fb_race.ready, __ATOMIC_ACQUIRE))
+		sched_yield();
+	for (i = 0; started && i < FB_RACE_MAPS; i++) {
+		uint32_t tag = 0xfb000000u | i, got = 0;
+		uint32_t *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fb_race.fd, 0);
+		struct fb_var_screeninfo v = orig;
+
+		if (p == MAP_FAILED) {
+			__atomic_fetch_add(&fb_race.bad, 1, __ATOMIC_RELAXED);
+			break;
+		}
+		maps++;
+		__atomic_store_n(p, tag, __ATOMIC_RELAXED);
+		if (pread(fb_race.fd, &got, sizeof(got), 0) != sizeof(got) || got != tag)
+			stale++;
+		v.xres = v.xres_virtual = 128;
+		v.yres = v.yres_virtual = 128;
+		if (!ioctl(fb_race.fd, FBIOPUT_VSCREENINFO, &v) || errno != EBUSY)
+			allowed++;
+		munmap(p, 4096);
+		if ((i & 7) == 7)
+			sched_yield();
+	}
+	__atomic_store_n(&fb_race.stop, 1, __ATOMIC_RELEASE);
+	if (started)
+		pthread_join(th, NULL);
+	syscall(SYS_sched_setaffinity, 0, sizeof(all), &all);
+	ioctl(fb_race.fd, FBIOPUT_VSCREENINFO, &orig);
+	close(fb_race.fd);
+	CHECK(started && !fb_race.bad && maps == FB_RACE_MAPS && fb_race.changes > 0 && !stale && !allowed,
+	      "kwfb: mmap racing mode changes on %s CPU: %d/%d maps, %d mode changes, %d stale maps, "
+	      "%d changes allowed while mapped, %d errors",
+	      online > 1 ? "another" : "the same", maps, FB_RACE_MAPS, fb_race.changes, stale, allowed, fb_race.bad);
+}
+
+/*
  * kwfb (drivers/video/fbdev/kwfb.c): /dev/fb0 (char 29:0; chrdev_node)
  * exists only with a host display (CLI --display). One program at a time:
  * while an open file exists a second open fails with EBUSY, also once its
  * opener has closed it but a forked child still holds the shared file, and
  * while a mapping outlives close(); when the last reference is gone (the
- * child's exit, munmap) the device opens again.
+ * child's exit, munmap) the device opens again. Then fb_race_check().
  */
 static void fb_checks(void)
 {
@@ -3065,8 +3278,6 @@ static void fb_checks(void)
 	if (map != MAP_FAILED)
 		munmap(map, 4096);
 	after_map = open_err(node);
-	if (made)
-		unlink(node);
 	CHECK(a >= 0 && busy_open == EBUSY && busy_child == EBUSY && WIFEXITED(status) && !after_child &&
 	      map != MAP_FAILED && busy_map == EBUSY && !after_map,
 	      "kwfb: first open %s; second open: %s, held by a forked child: %s, after its exit: %s; mmap %s, "
@@ -3075,6 +3286,9 @@ static void fb_checks(void)
 	      busy_child ? strerror(busy_child) : "allowed?", after_child ? strerror(after_child) : "ok",
 	      map != MAP_FAILED ? "ok" : "FAILED", busy_map ? strerror(busy_map) : "allowed?",
 	      after_map ? strerror(after_map) : "ok");
+	fb_race_check(node);
+	if (made)
+		unlink(node);
 }
 
 /*
@@ -4628,6 +4842,7 @@ int main(int argc, char **argv)
 		mkdir("/proc", 0555);
 		mount("proc", "/proc", "proc", 0, NULL);
 		uaccess_checks();
+		fb_checks();
 		smp_checks();
 		lse_smp_checks();
 		excl_smp_checks();
@@ -4752,6 +4967,7 @@ int main(int argc, char **argv)
 	input_handler_checks();
 	vsock_checks();
 	ninep_checks();
+	camera_checks();
 	shm_checks();
 	fb_checks();
 	park_checks();

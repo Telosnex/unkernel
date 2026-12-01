@@ -28,6 +28,7 @@ import type { KernelHandle } from "./sdk.ts";
 import { isHeld, isRunning, ui$ } from "./store.ts";
 import { termWindow } from "./termtabs.ts";
 import { promptDir, shellQuote, uploadFile } from "./upload.ts";
+import { startTransfer } from "./transfers.ts";
 import { getCurrent } from "./wayland/state.ts";
 import { wm } from "./wm.ts";
 import type { DndBridge, Wland } from "wland/client";
@@ -53,11 +54,13 @@ export async function uploadFiles(files: readonly File[], dir?: string): Promise
 	let done = 0, shown: number | undefined, at = performance.now();
 	const paths: string[] = [];
 	let failed: Error | null = null;
+	const rec = startTransfer({ kind: "upload", name: what, total, path: dir });
 	for (const f of files) {
 		try {
 			paths.push(await uploadFile(vm, f, {
 				dir,
 				onBytes: (sent) => {
+					rec.progress(done + sent);
 					const t = performance.now();
 					if (t - at < PROGRESS_MS) return;
 					at = t;
@@ -69,7 +72,11 @@ export async function uploadFiles(files: readonly File[], dir?: string): Promise
 			ui.hostLog(`[host] drop: ${(e as Error)?.message ?? e}`);
 		}
 		done += f.size;
+		rec.progress(done);
 	}
+	const where = paths.length === 1 ? paths[0] : paths.length ? paths[0]!.slice(0, paths[0]!.lastIndexOf("/")) || "/" : undefined;
+	if (!paths.length) rec.fail(failed ?? new Error("nothing was copied"));
+	else rec.finish({ path: where, error: failed ? `${files.length - paths.length} of ${files.length} not copied: ${failed.message}` : undefined });
 	if (shown !== undefined) ui.toastHide(shown);
 	if (failed) ui.toast(`Not copied: ${failed.message}`, { ms: 6000 });
 	return paths;

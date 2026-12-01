@@ -7,7 +7,7 @@ break. Longer topics are in `.agents/kernel/`:
 | --- | --- |
 | [kernel/smp.md](kernel/smp.md) | the SMP build: model, moving tasks, IPIs, MM, waiting for another CPU, devices, costs |
 | [kernel/parking.md](kernel/parking.md) | parking every task, snapshots and restore, on UP and on SMP |
-| [kernel/devices.md](kernel/devices.md) | console, kwblk, kwnet, kwfb, kwinput, kwsnd, kwvsock, kwshm, kwvirtio and virtio-gpu, 9p |
+| [kernel/devices.md](kernel/devices.md) | console, kwblk, kwnet, kwfb, kwinput, kwsnd, kwcam, kwvsock, kwshm, kwvirtio and virtio-gpu, kwserial, kwbt, kwusb, 9p |
 | [kernel/config.md](kernel/config.md) | `kw_defconfig` rules, what is on and off, measured options |
 | [kernel/tests.md](kernel/tests.md) | kwtest and abitest coverage, other checks, debugging |
 | [kernel/guest.md](kernel/guest.md) | the base initramfs and its shell, the kw layer, the Alpine and Debian images, guest tools and shims |
@@ -15,19 +15,23 @@ break. Longer topics are in `.agents/kernel/`:
 ## Tree and patch workflow
 
 `vendor/src/linux-wasm-kernel` is a git tree on branch `kw-arm64-user`:
-base `7595a62d45e` (Linux v7.3.4 from kernel.org) plus one commit per file
-in `kernel/patches/linux/`. On a fresh clone build.sh
-(`prepare_kernel_tree`) creates the branch with `git am` on a shallow
-fetch (`git fetch --deepen=100` for more history; `LINUX_REPO` names where
-the base comes from); it warns when the checked-out HEAD of `KSRC` has
-another number of commits than the series has patches.
+base `7595a62d45e` (Linux v7.3.4 from kernel.org) plus one commit per
+patch in `kernel/patches/linux/`, applied in the order of its `series`
+file. On a fresh clone build.sh (`prepare_kernel_tree`) creates the
+branch with `git am` on a shallow fetch (`git fetch --deepen=100` for
+more history; `LINUX_REPO` names where the base comes from); it warns
+when the checked-out HEAD of `KSRC` has another number of commits than
+the series has patches.
 
 `arch/wasm` grew from Joel Severin's linux-wasm series (`joelseverin/linux`,
 branch `wasm-7.0`); nothing is fetched from that fork. The first two
 patches (the arch panic hook, modpost on Wasm) are his as they were, and
 the arch patch, which keeps about a quarter of its lines from his port,
 names him in a `Co-developed-by` trailer (keep it when rewording that
-patch).
+patch). The virtio-gpu damage-clip backports keep their upstream author,
+the BPF arena patch is Greg Bell's (from unLAB), and every other patch
+is Pooya Parsa's (set `user.name` and `user.email` in the kernel tree,
+so new commits are too).
 
 ```sh
 cd vendor/src/linux-wasm-kernel
@@ -35,36 +39,40 @@ git commit -a          # a new patch, or `git commit --fixup X` and then
                        # GIT_SEQUENCE_EDITOR=: git -c rebase.updateRefs=false rebase -i --autosquash 7595a62d45e
 cd ../../..
 kernel/build.sh kernel
-rm kernel/patches/linux/*.patch
-git -C vendor/src/linux-wasm-kernel format-patch -N -o "$PWD/kernel/patches/linux" 7595a62d45e..kw-arm64-user
+kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and series
 ```
 
 - One patch per piece, in this order: generic changes (Joel's two, stock
-  LLVM, `VMALLOC_FLAT`, 9p `metatimeout`, the kthread park points, the
-  random vmfork reseed, the switches for NET_DEVMEM, DRM_PANEL_BRIDGE,
-  DRM_DDC and DRM_HDMI_INFOFRAMES, the virtio-gpu damage-clip backports
-  and capset wait, `drop_caches()` for callers in the kernel); the arch;
-  the ISA; each driver (kwblk, kwnet,
-  kwfb, kwinput, sysrq, kwsnd, kwvsock, kwshm, kwvirtio); parking; kwvsock's reset
-  after a restore; `kw_defconfig`; then the SMP series (the atomics and
-  shared-memory build, the atomic tweaks, the generic mm, sched, kthread,
-  workqueue and csd hooks, the arch and per-driver SMP patches, blocking
-  waits, unfair spinlocks, not waiting for a compiling CPU);
-  `wasm: run arm64 user space`, which rewrites the arch and ISA patches'
-  riscv64 user ABI (registers, syscalls, uapi, ELF, signals, cpuinfo, the
-  feature table and `kw.isa=`, the exclusive monitor, the kernel's copy of
-  `kw_emu.h`); and last the guest pc sampling (prof.c).
+  LLVM, the mm changes (`VMALLOC_FLAT`, percpu-km with it, BPF arena
+  maps left out with it, the `folio_ref_add()` skip, `drop_caches()`
+  for callers in the kernel), `BPF_CGDEV_ONLY` (a bpf(2) for cgroup
+  device filters only), 9p `metatimeout`, the kthread park
+  points, the random vmfork reseed, the sched, kthread, workqueue and
+  csd hooks for tasks that stay on their CPU, the `cond_resched()` poll, the switch for NET_DEVMEM, the
+  configurable default conntrack hash size and number of dummy
+  devices, the switches for
+  DRM_PANEL_BRIDGE, DRM_DDC and DRM_HDMI_INFOFRAMES, the virtio-gpu
+  damage-clip backports and capset wait); the arch (everything in
+  `arch/wasm` but its configs, with hvc_wasm: UP and SMP, the arm64 user
+  ABI, parking and snapshots, pc sampling); each driver, with its SMP
+  part (kwblk, kwnet, kwfb, kwinput, sysrq, kwsnd, kwcam, kwvsock, kwshm,
+  kwvirtio, kwserial, kwbt, kwusb); and last `kw_defconfig` with `kw_smp.config`.
 - A fix or an extension of a piece is a `git commit --fixup` of its patch,
-  autosquashed; an arm64 fix, or a kwemu ABI change that changes the
-  header or what the kernel advertises, is a fixup of `wasm: run arm64
-  user space`. A
-  new piece (a driver, a generic change) is a new patch placed with its
-  kind, with a kernel-style subject (`wasm: ...`); its config options go in
-  the `kw_defconfig` patch. Each patch need not build on its own; the
-  whole series must.
-- Keep `-N` (no `n/m` counter) on export.
+  autosquashed: an arch, arm64 or kwemu ABI change is a fixup of `wasm:
+  add the Wasm (WebAssembly) architecture`, a config change one of `wasm:
+  add kw_defconfig`. A new piece (a driver, a generic change) is a new
+  patch placed with its kind, with a kernel-style subject (`wasm: ...`);
+  its config options go in the `kw_defconfig` patch. Each patch need not
+  build on its own; the whole series must. Keep the commit messages
+  describing what the patch does now, not how it got there.
+- The export is deterministic so that a change shows only in the patch
+  it changes: file names without numbers (the order is `series`), a zero
+  commit hash, no git version signature and no `index` lines, with the
+  diff options fixed whatever the git config says. Rewording a subject
+  renames its file. `export-patches.sh --check TREE BASE..HEAD DIR` exits
+  1 when DIR is not the export.
 - To check that the series applies to a clean base:
-  `git -C vendor/src/linux-wasm-kernel worktree add /path/x 7595a62d45e && git -C /path/x am "$PWD"/kernel/patches/linux/*.patch`,
+  `git -C vendor/src/linux-wasm-kernel worktree add /path/x 7595a62d45e && git -C /path/x am $(sed "s|^|$PWD/kernel/patches/linux/|" kernel/patches/linux/series)`,
   built with `KSRC=/path/x KOUT=vendor/build/kernel-x kernel/build.sh kernel`.
 - Kbuild runs the toolchain through
   `kernel/tools/fake-llvm/llvm-wrapper.py` (`LLVM=` is the wrapper,
@@ -91,7 +99,7 @@ git -C vendor/src/linux-wasm-kernel format-patch -N -o "$PWD/kernel/patches/linu
 | features: the table, `kw.isa=`, AT_HWCAP, cpuinfo | `arch/wasm/kernel/cpu.c`, `kw_isa_init()` from `tlb.c` |
 | IRQ numbers, IPI bits | `arch/wasm/include/asm/irq.h` |
 | guest pc sampling (`kw_prof`, its rings and file names) | `arch/wasm/kernel/prof.c`, `asm/kwprof.h` |
-| devices | `drivers/tty/hvc/hvc_wasm.c`, `drivers/block/kwblk.c`, `drivers/net/kwnet.c`, `drivers/video/fbdev/kwfb.c`, `drivers/input/kwinput.c`, `sound/drivers/kwsnd.c`, `net/vmw_vsock/kwvsock.c`, `drivers/misc/kwshm.c`, `drivers/virtio/kwvirtio.c` |
+| devices | `drivers/tty/hvc/hvc_wasm.c`, `drivers/block/kwblk.c`, `drivers/net/kwnet.c`, `drivers/video/fbdev/kwfb.c`, `drivers/input/kwinput.c`, `sound/drivers/kwsnd.c`, `drivers/media/platform/kwcam.c`, `net/vmw_vsock/kwvsock.c`, `drivers/misc/kwshm.c`, `drivers/virtio/kwvirtio.c`, `drivers/tty/serial/kwserial.c`, `drivers/usb/host/kwusb.c`, `drivers/bluetooth/kwbt.c` |
 
 ## The kwemu contract (`include/kw_emu.h`)
 
@@ -180,7 +188,11 @@ a patch re-export.
   detected.
 - uaccess (`copy_{to,from}_user`, `clear_user`, futex ops; fault.c) walks
   the user page tables in software and faults pages in;
-  `get_user`/`put_user` and `strn*_user` are the generic ones on top.
+  `get_user`/`put_user` (asm/uaccess.h) do a single load or store through
+  `kw_user_addr()` for aligned 1, 2, 4 and 8 bytes, single-copy atomic on
+  a shared memory as `memcpy`'s `memory.copy` is not, and an unaligned
+  one through `raw_copy_{from,to}_user()`; `strn*_user` are the generic
+  ones on top.
   - As a hardware MMU retries the access, `kw_user_addr()` walks again for
     as long as the fault succeeds (another thread may take the page away in
     between: a zap, a fork's COW write-protect). A real fault error, a
@@ -237,7 +249,10 @@ Parking and snapshots work on both kernels. Details:
 
 The runtime is `js/core/kernel.ts` (`Kernel`) with `js/core/wasi.ts`, shared
 by Node and browsers (js.md). A host must provide every import, or
-instantiation fails; a standalone WASI runtime cannot run the kernel.
+instantiation fails; a standalone WASI runtime cannot run the kernel. The
+SDK stubs the imports it lacks (a kernel newer than it), with a warning: a
+device's probe (`unkernel.wasm_driver_*_init`) answers -ENODEV, so the
+kernel registers nothing for it; any other throws when called (a trap).
 
 **`wasi_snapshot_preview1`** (kernel `wasi.c`):
 
@@ -264,14 +279,14 @@ instantiation fails; a standalone WASI runtime cannot run the kernel.
 restored snapshot's `__kw_resume()`, which the host answers with
 `kw_secondary_resume`) and `wasm_stack_drop` (SMP kernels only),
 `wasm_driver_console_size`, `wasm_dump_stacktrace`, the device imports (`wasm_driver_block_*`, `_net_*`, `_fb_*`, `_input_*`,
-`_sound_*`, `_vsock_*`, `_shm_*`, `_virtio_*`; devices.md) and kwemu's
+`_sound_*`, `_camera_*`, `_vsock_*`, `_shm_*`, `_virtio_*`, `_serial_*`, `_bt_*`, `_usb_*`; devices.md) and kwemu's
 `kw_host_jit_caps`/`compile`/`free` (host `js/core/jit.ts`). **`env`**
 holds only `memory`, fixed size, chosen by the host.
 
 The host writes kernel memory only for `wasm_host_irqs` (and with a
 profile the other CPUs' words, and `kw_prof`'s flags, period and ring
-tails), kwblk and kwnet data, kwinput events, kwvsock packets, kwshm
-requests, the pages of shmem files exported to it, and WASI results (and all of it for a restored
+tails), kwblk and kwnet data, kwinput events, kwsnd's captured PCM,
+kwcam's frames (and a compressed stream's chunks and `struct kwcam_chunk`), kwvsock packets, kwshm requests, kwserial's received bytes, kwbt's received packets, kwusb's IN data, isochronous packet results and completion records (during `wasm_driver_usb_reap`), the pages of shmem files exported to it, and WASI results (and all of it for a restored
 snapshot, before `kw_resume`). It does not write `boot_command_line` or the
 initrd bounds. `node test/wasi-node.ts` checks the WASI side against
 Node's `node:wasi`.
@@ -289,7 +304,12 @@ Node's `node:wasi`.
   a notify: kwemu.md, Measuring), virtio = 10 (kwvirtio: used buffers or a
   config change; on SMP also another CPU's queue notifications for CPU 0),
   drop caches = 11 (set with snapshot: sync and drop the file caches
-  before it; parking.md).
+  before it; parking.md), serial = 12 (kwserial: a port's events; on SMP
+  also another CPU's output for CPU 0), usb = 13 (kwusb: completions or a
+  port change; on SMP also another CPU's submits, cancels and resets for
+  CPU 0), bt = 14 (kwbt: packets received,
+  room to send, a controller attached or detached; on SMP also another
+  CPU's sends for CPU 0).
   Bits without a handler are cleared and
   ignored. SMP adds a word per CPU and IPI bits 24-27
   (smp.md).
@@ -440,7 +460,7 @@ the quick loop and never builds SMP.
   `base.cpio` (uncompressed: `--no-gzip` in `bundle_base`), its command
   line and the data disk template in custom sections (`unkernel.initrd`,
   `unkernel.cmdline`, `unkernel.datadisk`), and `unkernel.kernel.smp.kwpatch`, a patch from the
-  UP kernel to the SMP one (`tools/kwdiff.mjs`, 1.3 MiB) that the runtime
+  UP kernel to the SMP one (`tools/kwdiff.mjs`, 2.0 MiB) that the runtime
   applies when asked for more than one CPU (js.md, CPU threads). There is
   no wasm64 bundle. bundle.mjs refuses two kernels that are not the UP and
   SMP builds of one tree: their banners must differ only in `SMP`, kwemu's

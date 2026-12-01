@@ -9,13 +9,15 @@
 #   test/gl/vtest-check.sh [--server PATH] [--single] [--fork] [--loose] [--keep]
 #                          [--socket PATH] [--ref-socket PATH] [TEST...]
 #
-# TEST: info es2 gl sdl weston multi state (default: all). One server process
+# TEST: info es2 gl sdl weston multi state ubo12 (default: all). One server process
 # serves every client (--no-fork), as the renderer in the page will; --fork
 # gives each client a server process of its own instead. multi's
 # screenshot wants a look (--keep): the check only knows that six clients
 # drew something. state runs kwgl-state.c: clients with different GL state
 # take turns, and each frame must equal the same client's frame when it runs
-# alone on a multi-context server started for the comparison.
+# alone on a multi-context server started for the comparison. ubo12 runs
+# kwgl-ubo12.c: a GLES 3 context with twelve uniform blocks in each stage,
+# each from its own buffer.
 # --single puts every renderer context on one GL context, as WebGL2 needs
 # (--single-gl-context, from gl/patches/virglrenderer). --loose leaves
 # the host's extensions alone. --keep leaves the work directory (logs,
@@ -49,7 +51,7 @@ while [ $# -gt 0 ]; do
 	esac
 	shift
 done
-[ ${#tests[@]} -gt 0 ] || tests=(info es2 gl sdl weston multi state)
+[ ${#tests[@]} -gt 0 ] || tests=(info es2 gl sdl weston multi state ubo12)
 [ -x "$server" ] || { echo "no virgl_test_server (gl/wasm/build.sh native, or pass --server)"; exit 2; }
 { [ -n "$socket" ] && [ -n "$ref_socket" ]; } || echo "server: $server"
 case ${VTEST_ENV:-} in *KW_SINGLE_CTX*)
@@ -233,6 +235,13 @@ for t in "${tests[@]}"; do
 			[ $ok = 1 ] || diff "$work/state-ref.txt" "$work/state.txt" | head -12
 		fi
 		report state $ok "$detail" ;;
+	ubo12)
+		ok=0; detail="cannot build kwgl-ubo12.c"
+		if cc -O2 -o "$work/kwgl-ubo12" "$here/kwgl-ubo12.c" -lEGL -lGLESv2 2>"$work/ubo12-cc.log"; then
+			guest timeout 60 "$work/kwgl-ubo12" virgl >"$work/ubo12.log" 2>&1 && ok=1
+			detail="$(grep -h '^UBO limits\|^PASS\|failed\|error\|unexpected' "$work/ubo12.log" | tr '\n' ';' | sed 's/;$//')"
+		fi
+		report ubo12 $ok "$detail" ;;
 	*) echo "unknown test $t"; fails=$((fails + 1)) ;;
 	esac
 done

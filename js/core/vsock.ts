@@ -143,9 +143,10 @@ export interface VsockSnapshot {
 	guestCid: number;
 	rxMax: number;
 	/**
-	 * Host file systems (inline mode): each mount's 9p session and the
-	 * vsock connection it runs on, which a restore takes over; the kernel
-	 * keeps exactly these connections and resets every other.
+	 * Host file systems (inline, or in worker mode with commit): each
+	 * mount's 9p session and the vsock connection it runs on, which a
+	 * restore takes over; the kernel keeps exactly these connections and
+	 * resets every other.
 	 */
 	mounts?: MountsSnapshot;
 }

@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The page's persistent data disk: an ext4 file system labelled kwdata (the
-// guest mounts it at /data) kept in IndexedDB (the SDK's openDataDisk). This
-// module owns the browser side: the template, the one-tab-at-a-time lock,
-// storage persistence and quota, and export, import and reset. boot.ts
-// calls attachDataDisk() and wires the rest to KW.*.
-import { DATA_DISK_NAME, gzipBlob, importDataDisk, openDataDisk, resetDataDisk, type CowDisk } from "./sdk.ts";
+// guest mounts it at /data) kept in IndexedDB (the SDK's openDataDisk) or,
+// in worker mode, in OPFS (built by the kernel worker from a spec; boot.ts
+// dataSpec()). This module owns the browser side: the template, the
+// one-tab-at-a-time lock, storage persistence and quota, export, import and
+// reset, and the jobs on the OPFS disk that need a worker of their own
+// (runDataJob(): data-worker.ts). boot.ts calls attachDataDisk() inline and
+// wires the rest to KW.*.
+import { DATA_DISK_NAME, dataDiskInfo, gzipBlob, importDataDisk, openDataDisk, resetDataDisk, type CowDisk, type DataDiskBackend, type DataDiskInfo } from "./sdk.ts";
+import type { DataJob, DataJobMessage } from "./data-worker.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -13,6 +17,8 @@ export interface DiskLock {
 	held: boolean;
 	how: string;
 	why?: unknown;
+	/** Web Locks, held: let go of it (otherwise held for the page's lifetime). */
+	release?: () => void;
 }
 
 /**
@@ -26,13 +32,35 @@ export function acquireDiskLock(name = DATA_DISK_NAME): Promise<DiskLock> {
 	if (navigator.locks?.request) {
 		return new Promise((resolve) => {
 			navigator.locks.request(key, { ifAvailable: true }, (lock) => {
-				resolve({ held: !!lock, how: "Web Locks" });
-				if (lock) return new Promise<void>(() => {}); // released when the page goes away
-				return undefined;
+				if (!lock) { resolve({ held: false, how: "Web Locks" }); return undefined; }
+				// Held until release(), or until the page goes away.
+				return new Promise<void>((release) => resolve({ held: true, how: "Web Locks", release }));
 			}).catch((e: unknown) => resolve(probeLock(key, e)));
 		});
 	}
 	return probeLock(key);
+}
+
+/**
+ * Resolves once the disk lock was free while this tab is shown (the tab that
+ * held it closed): a request without `ifAvailable`, let go as soon as it is
+ * granted, then a second so a tab that reloads takes it back first (a
+ * hidden tab waits until it is shown: the reload is the shown tab's). It
+ * does not hold the lock: take it with acquireDiskLock(), which may still
+ * fail. Never resolves where Web Locks are missing (the BroadcastChannel
+ * probe has nothing to wait on); `signal` withdraws the request.
+ */
+export async function diskLockFreed(signal: AbortSignal, name = DATA_DISK_NAME): Promise<void> {
+	if (!navigator.locks?.request) return new Promise<void>(() => {});
+	try {
+		await navigator.locks.request(`kwdisk:${name}`, { signal }, () => undefined);
+	} catch {
+		return new Promise<void>(() => {}); // withdrawn, or refused
+	}
+	while (document.visibilityState !== "visible" && !signal.aborted)
+		await new Promise((r) => document.addEventListener("visibilitychange", r, { once: true }));
+	await sleep(1000);
+	if (signal.aborted) return new Promise<void>(() => {});
 }
 
 async function probeLock(key: string, why?: unknown): Promise<DiskLock> {
@@ -83,9 +111,13 @@ export async function storageState({ ask = false }: { ask?: boolean } = {}): Pro
 }
 
 export interface DataAttach {
-	/** null: no data disk (reason says why). */
+	/** null: no data disk (reason says why); in worker mode always null (the disk is the worker's). */
 	disk: CowDisk | null;
 	lock: DiskLock | null;
+	/** Where it is kept: IndexedDB, or (worker mode only) OPFS. */
+	backend: DataDiskBackend;
+	/** Worker mode: a disk spec went to the worker. */
+	spec?: boolean;
 	/** Attached, but not persistently: why. */
 	notice?: string;
 	reason?: string;
@@ -93,36 +125,75 @@ export interface DataAttach {
 	from?: string;
 }
 
-/** Open the data disk for this page; `size` (bytes) grows a smaller saved disk (openDataDisk()). */
-export async function attachDataDisk({ enabled, bundled, size, log, onError }: {
+/** Why a tab without the lock has no data disk (Settings' status line: "No data disk: …"). */
+export const OTHER_TAB = "open in another tab";
+
+/**
+ * Open the data disk for this page, under `lock` (boot.ts takes it before
+ * anything touches the disk; not held: no data disk); `size` (bytes) grows
+ * a smaller saved disk (openDataDisk()).
+ */
+export async function attachDataDisk({ enabled, bundled, size, lock, log, onError }: {
 	enabled: boolean;
 	bundled: Uint8Array | undefined;
 	size?: number;
+	lock: DiskLock | null;
 	log: (m: string) => void;
 	onError: (e: unknown) => void;
 }): Promise<DataAttach> {
-	if (!enabled) return { disk: null, lock: null, reason: "off (?data=0)" };
-	if (typeof indexedDB === "undefined") return { disk: null, lock: null, reason: "no IndexedDB in this browser" };
+	const backend = "idb";
+	if (!enabled) return { disk: null, lock: null, backend, reason: "off (?data=0)" };
+	if (typeof indexedDB === "undefined") return { disk: null, lock: null, backend, reason: "no IndexedDB in this browser" };
+	lock ??= await acquireDiskLock();
+	if (!lock.held) return { disk: null, lock, backend, reason: OTHER_TAB };
 	const tpl = loadTemplate(bundled);
-	if (!tpl.bytes) return { disk: null, lock: null, reason: `no template (${tpl.from})` };
-	const lock = await acquireDiskLock();
-	if (!lock.held) {
-		const disk = await openDataDisk({ template: tpl.bytes, mode: "snapshot", size, log });
-		return { disk, lock, from: tpl.from, notice: `open in another tab: this tab's /data is ${disk.notice} (changes are not saved)` };
-	}
+	if (!tpl.bytes) return { disk: null, lock, backend, reason: `no template (${tpl.from})` };
 	try {
 		const disk = await openDataDisk({ template: tpl.bytes, size, log, onError });
-		return { disk, lock, from: tpl.from };
+		return { disk, lock, backend, from: tpl.from };
 	} catch (e) {
-		// A saved disk of another format, or IndexedDB refusing (private
-		// browsing, disabled storage): run on a copy of the template.
+		// A saved disk of another format, one moved to OPFS (a fenced copy), or
+		// IndexedDB refusing (private browsing, disabled storage): run on a copy
+		// of the template.
 		const err = e as Error;
 		log(`[host] data disk: not attached persistently: ${err.name}: ${err.message}`);
 		const disk = await openDataDisk({ template: tpl.bytes, mode: "snapshot", size, log, snapshotLimit: 0 });
 		const why = err.name === "DataDiskFormatError" ? err.message : `IndexedDB failed (${err.name}: ${err.message})`;
-		return { disk, lock, from: tpl.from, notice: `${why}; this tab's /data is a fresh disk in memory (changes are not saved)` };
+		return { disk, lock, backend, from: tpl.from, notice: `${why}; this tab's /data is a fresh disk in memory (changes are not saved)` };
 	}
 }
+
+/** What IndexedDB and OPFS hold of the data disk (dataDiskInfo(): nothing opened, nothing written). */
+export async function dataStores(): Promise<{ idb: DataDiskInfo; opfs: DataDiskInfo }> {
+	const [idb, opfs] = await Promise.all([dataDiskInfo({ backend: "idb" }), dataDiskInfo({ backend: "opfs" })]);
+	return { idb, opfs };
+}
+
+/**
+ * Run a data disk job in a worker of its own (data-worker.ts): migrate the
+ * IndexedDB disk to OPFS or import a .kwsparse image into OPFS (the kernel
+ * worker must not have the OPFS disk open), or remove the blocks of the
+ * fenced IndexedDB copy (in the background; progress counts the blocks
+ * removed, total 0). Rejects with an error of the job's name
+ * (DataDiskSpaceError, DiskInUseError, ...).
+ */
+export function runDataJob<T>(job: DataJob, { onProgress, log }: { onProgress?: (done: number, total: number) => void; log?: (m: string) => void } = {}): Promise<T> {
+	const w = new Worker(new URL("./data-worker.ts", import.meta.url), { type: "module", name: "unkernel-data" });
+	return new Promise<T>((resolve, reject) => {
+		w.onmessage = (e: MessageEvent<DataJobMessage>) => {
+			const m = e.data;
+			if (m.t === "progress") onProgress?.(m.done, m.total);
+			else if (m.t === "log") log?.(m.msg);
+			else if (m.t === "done") resolve(m.value as T);
+			else reject(Object.assign(new Error(m.message), { name: m.name }));
+		};
+		w.onerror = (e) => reject(new Error(`the data disk worker failed: ${e.message || "it did not start"}`));
+		w.postMessage(job, job.op === "import" ? [job.bytes.buffer as ArrayBuffer] : []);
+	}).finally(() => w.terminate());
+}
+
+/** Remove the OPFS data disk (its directory; DiskInUseError while a worker has it open). */
+export const resetOpfsDataDisk = (): Promise<void> => resetDataDisk({ backend: "opfs" });
 
 /** Download the disk's current content as a .kwsparse.gz file. */
 export async function exportDataDisk(disk: CowDisk): Promise<{ name: string; blocks: number; bytes: number }> {

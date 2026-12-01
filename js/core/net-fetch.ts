@@ -11,13 +11,15 @@
 // A routed name resolves to a reserved address of 198.51.100.0/24
 // (TEST-NET-2: outside Wisp's 198.18.0.0/15 and the guest's 10.0.2.0/24,
 // and passed through by NetStack.backendHost()). A connection to it on port
-// 80 is served here; on another port it is refused.
+// 80 is served here; on another port it goes to the inner backend by name
+// (https to the real host), or is refused without one. UDP to it is refused.
+// UDP to anything else goes to the inner backend's udp(), if it has one.
 //
 // A string route rewrites the URL's prefix (http://HOST/path?q becomes
 // BASE/path?q) and forwards only the headers in FORWARD_HEADERS; a
 // function route gets a Request with the guest's headers.
 
-import type { NetBackend, NetConnection, NetConnectionEvents } from "./net.ts";
+import type { NetBackend, NetConnection, NetConnectionEvents, NetDatagramEvents, NetDatagramSocket } from "./net.ts";
 
 /** A base URL (prefix rewrite) or a handler. */
 export type FetchRoute = string | ((req: Request) => Response | Promise<Response>);
@@ -107,6 +109,7 @@ export function fetchRoutes(inner: NetBackend | undefined, routes: Record<string
 		byIp.set(r.ip, r);
 	}
 	const conns = new Set<() => void>();
+	const innerPing = inner?.ping?.bind(inner);
 
 	function fetchFor(host: string, route: FetchRoute, req: Req, signal: AbortSignal): Promise<Response> {
 		if (typeof route !== "string") {
@@ -262,7 +265,19 @@ export function fetchRoutes(inner: NetBackend | undefined, routes: Record<string
 		};
 	}
 
+	/** UDP to a routed address: port unreachable. */
+	function refusedUdp(ev: NetDatagramEvents): NetDatagramSocket {
+		ev.onClose(Object.assign(new Error("connection refused"), { code: "ECONNREFUSED" }));
+		return { send() {}, close() {} };
+	}
+	const innerUdp = inner?.udp?.bind(inner);
+
 	return {
+		...(innerUdp && {
+			udp(addr: { host: string; port: number }, ev: NetDatagramEvents): NetDatagramSocket {
+				return byIp.has(addr.host) || byName.has(normName(addr.host)) ? refusedUdp(ev) : innerUdp(addr, ev);
+			},
+		}),
 		lookup(name) {
 			const r = byName.get(normName(name));
 			if (r) return Promise.resolve([r.ip]);
@@ -270,9 +285,16 @@ export function fetchRoutes(inner: NetBackend | undefined, routes: Record<string
 		},
 		connect(addr, ev) {
 			const r = byIp.get(addr.host) ?? byName.get(normName(addr.host));
-			if (r) return addr.port === 80 ? serve(r.name, r.route, ev) : refused(ev, `connection refused (${r.name} serves port 80 only)`);
+			if (r && addr.port === 80) return serve(r.name, r.route, ev);
+			// Another port (https): the real host, by name, as its address here is a routed one.
+			if (r) return inner ? inner.connect({ ...addr, host: r.name }, ev) : refused(ev, `connection refused (${r.name} serves port 80 only)`);
 			return inner ? inner.connect(addr, ev) : refused(ev, "connection refused");
 		},
+		// The reserved addresses answer pings, but only next to an inner
+		// backend that pings: without one, NetStack refuses them all at once.
+		...(innerPing && {
+			ping: (host: string, timeoutMs: number) => byIp.has(host) ? Promise.resolve(true) : innerPing(host, timeoutMs),
+		}),
 		close() {
 			for (const abort of [...conns]) abort();
 			inner?.close?.();

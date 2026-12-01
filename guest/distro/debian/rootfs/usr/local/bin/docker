@@ -10,21 +10,19 @@
 #   the package starts already uses it. The user is added to the group
 #   docker; until their next login this shim runs the CLI through
 #   `sudo -n -E -u USER`, which picks up the new group.
-# - daemon.json (written when missing): the kernel has no netfilter and no
-#   bridge (no iptables, no default bridge network), no cgroup namespaces
-#   (cgroupns host), and the root is an overlay, on which overlay2 cannot
-#   put its upper layers: with a data disk the data root is
-#   /data/distros/debian/docker (outside the root's overlay, so a
-#   kw-overlay discard leaves the images there), else a tmpfs mounted on
-#   /var/lib/docker for this boot. The runtime is
+# - daemon.json (written when missing): IPv4 bridge networking, ip6tables
+#   off and cgroupns host (no cgroup namespaces). Overlay2 needs its
+#   upper layers outside the guest's root overlay. With a data disk the
+#   data root is /data/distros/debian/docker (a kw-overlay discard leaves
+#   the images there), else a tmpfs mounted on /var/lib/docker for this
+#   boot. The runtime is
 #   /usr/local/libexec/kw-docker-runtime (crun; there is no BPF for the
 #   device cgroup).
 # - Start: the init script (`service docker start`, which sysv-rc also
 #   runs at boot) when dockerd is not running; then wait for its socket.
-# - Network: containers get the guest's own (--network host) for run,
-#   create and build unless the arguments name a network: the default
-#   network of a container would be an empty namespace, with no route
-#   out. Ports a container listens on are the guest's (-p is ignored).
+# - Network: Docker chooses its default network. If the daemon has disabled
+#   its default bridge (as in the old daemon.json), run, create and build
+#   keep using --network host unless the arguments name a network.
 # Exit 127 when Docker is missing and cannot be installed (no network, no
 # root), 1 when dockerd does not start (the end of /var/log/docker.log).
 
@@ -64,9 +62,7 @@ write_conf() {
 		echo '{'
 		[ -z "$root" ] || echo "  \"data-root\": \"$root\","
 		cat <<-'EOF'
-		  "iptables": false,
 		  "ip6tables": false,
-		  "bridge": "none",
 		  "default-cgroupns-mode": "host",
 		  "default-runtime": "kw-crun",
 		  "runtimes": { "kw-crun": { "path": "/usr/local/libexec/kw-docker-runtime" } }
@@ -108,7 +104,15 @@ for _ in $(seq 600); do
 done
 [ -S $sock ] || die "dockerd did not create $sock in 60 s (/var/log/docker.log)"
 
-# --- network: the guest's, unless the arguments name one --------------------------
+# The socket is root:docker 0660: a user just added to the group has it
+# only from the next login on.
+cli=("$real")
+if [ ! -w $sock ] && [ "$EUID" != 0 ]; then
+	sudo -n true 2>/dev/null || die "no access to $sock: log in again (the group docker), or use sudo"
+	cli=(sudo -n -E -u "$(id -un)" -- "$real")
+fi
+
+# --- network: keep the host fallback when the default bridge is disabled --------
 # The command: the first argument after the CLI's own options.
 args=("$@")
 i=0
@@ -119,6 +123,7 @@ while [ $i -lt ${#args[@]} ]; do
 	*) break ;;
 	esac
 done
+cli_opts=$i
 cmd=${args[i]-}
 case $cmd in container|image|builder) i=$((i + 1)) cmd="$cmd ${args[i]-}" ;; esac
 case $cmd in
@@ -127,13 +132,13 @@ run|create|build|"container run"|"container create"|"image build"|"builder build
 	for a in "${args[@]:i+1}"; do
 		case $a in --network|--network=*|--net|--net=*) net=1; break ;; esac
 	done
-	[ -n "$net" ] || args=("${args[@]:0:i+1}" --network host "${args[@]:i+1}") ;;
+	# Ask the selected daemon so old and custom configs stay untouched.
+	if [ -z "$net" ] &&
+		bridge=$("${cli[@]}" "${args[@]:0:cli_opts}" network ls \
+			--filter 'name=^bridge$' --format '{{.Name}}' 2>/dev/null) &&
+		[ -z "$bridge" ]; then
+		args=("${args[@]:0:i+1}" --network host "${args[@]:i+1}")
+	fi ;;
 esac
 
-# The socket is root:docker 0660: a user just added to the group has it
-# only from the next login on.
-if [ -w $sock ] || [ "$EUID" = 0 ]; then
-	exec $real "${args[@]}"
-fi
-sudo -n true 2>/dev/null || die "no access to $sock: log in again (the group docker), or use sudo"
-exec sudo -n -E -u "$(id -un)" -- $real "${args[@]}"
+exec "${cli[@]}" "${args[@]}"

@@ -16,6 +16,7 @@
 // refuses: the text, selected, in #copy-area.
 // Its element is #system (sysapps.ts), with class `open` while the window shows.
 import { useEffect, useRef, type RefObject } from "react";
+import { trackBottom } from "../bottom.ts";
 import { useAppVisible } from "../sysapps.ts";
 import { KW } from "../kw.ts";
 import { useStore, type Check } from "../store.ts";
@@ -81,17 +82,23 @@ function Checks() {
 	);
 }
 
-/** The kernel log: appended to, not re-rendered, as lines arrive (ui.logView); kept at its end while it is there. */
+/**
+ * The kernel log: appended to, not re-rendered, as lines arrive (ui.logView).
+ * It opens at its end (mounted when the section shows, after AppShell put a
+ * new section at its top) and follows new lines while the view is at the
+ * bottom (bottom.ts, from scroll events; also kept there when the window gets
+ * shorter); scrolled up, it stays put until scrolled back down.
+ */
 function LogPane({ body }: { body: RefObject<HTMLDivElement | null> }) {
 	const pre = useRef<HTMLPreElement>(null);
 	useEffect(() => {
-		const el = pre.current!, view = KW.ui!.logView;
+		const el = pre.current!, b = body.current!, view = KW.ui!.logView;
+		const bottom = trackBottom(b);
 		let rendered = 0, empty = false;
 		const render = (reset: boolean) => {
-			const b = body.current!;
-			const stick = b.scrollHeight - b.scrollTop - b.clientHeight < 40;
 			if (reset || empty) { el.textContent = ""; rendered = 0; empty = false; }
 			if (!view.lines.length) { el.textContent = "Nothing logged yet."; empty = true; return; }
+			const follow = bottom.at();
 			const frag = document.createDocumentFragment();
 			for (let i = rendered; i < view.lines.length; i++) {
 				const l = view.lines[i]!;
@@ -103,11 +110,11 @@ function LogPane({ body }: { body: RefObject<HTMLDivElement | null> }) {
 			}
 			el.append(frag);
 			rendered = view.lines.length;
-			if (stick) b.scrollTop = b.scrollHeight;
+			if (follow) b.scrollTop = b.scrollHeight;
 		};
 		render(true);
-		body.current!.scrollTop = body.current!.scrollHeight;
-		return view.subscribe(render);
+		const off = view.subscribe(render);
+		return () => { off(); bottom.dispose(); };
 	}, [body]);
 	return <pre id="log" ref={pre} className="text-[11.5px] leading-normal break-words whitespace-pre-wrap text-muted" />;
 }

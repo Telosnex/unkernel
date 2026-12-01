@@ -640,7 +640,7 @@ async function snapshotCheck() {
 		${messages ? "" : "(/root/work/threads.wasm spin 2 >/dev/null 2>/tmp/w/t.err; echo $? > /tmp/w/t.rc) >/dev/null 2>&1 &"}`);
 	await until(() => wasi.stats.running === n && wasi.stats.threads === 2 * (n - 3), 10000, `${n} programs running`);
 	await sleep(300);
-	// In a worker a snapshot may not have host file systems (they resume inline only).
+	// In a worker only a snapshot with commit may have host file systems, and these have none.
 	if (worker) await vm.mounts.get("/mnt/kw")!.unmount();
 	const old = wasi;
 	// One without stop: the guest and the programs go on.

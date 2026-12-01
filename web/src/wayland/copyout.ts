@@ -14,6 +14,7 @@
 //   saw there). The apps' own pastes are unaffected.
 import { KW } from "../kw.ts";
 import { isHeld, isRunning, ui$ } from "../store.ts";
+import { noteGuestSelection, startTransfer } from "../transfers.ts";
 import { readPaths, uriPaths } from "../upload.ts";
 import type { KernelHandle } from "../sdk.ts";
 import type { Wland } from "wland/client";
@@ -43,9 +44,12 @@ async function save(vm: KernelHandle, paths: string[]): Promise<void> {
 	const ui = KW.ui!, s = ui$().get();
 	if (!isRunning(s) || isHeld(s)) { ui.toast("Files can be saved once the system is running"); return; }
 	const id = ui.toast("Reading from the guest…", { ms: 60_000 });
+	const one = paths.length === 1 ? paths[0]! : null;
+	const rec = startTransfer({ kind: "save", name: one ? one.split("/").pop() || "/" : `${paths.length} files`, path: one ?? (paths[0]!.slice(0, paths[0]!.lastIndexOf("/")) || "/") });
 	try {
 		const { name, blob } = await readPaths(vm, paths);
 		ui.toastHide(id);
+		rec.finish({ done: blob.size });
 		const a = document.createElement("a");
 		a.href = URL.createObjectURL(blob);
 		a.download = name;
@@ -54,6 +58,7 @@ async function save(vm: KernelHandle, paths: string[]): Promise<void> {
 		a.remove();
 		setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
 	} catch (e) {
+		rec.fail(e);
 		ui.toast(`Not saved: ${(e as Error)?.message ?? e}`, { ms: 6000 });
 	}
 }
@@ -63,6 +68,7 @@ export function createCopyOut(vm: KernelHandle, wl: () => Wland | null): (ev: Wl
 	let seq = 0;
 	return (ev) => {
 		if (ev.type !== "selection") return;
+		noteGuestSelection();
 		const my = ++seq, engine = wl()?.engine;
 		if (!engine || ev.conn === 0 || !ev.mimes.includes(URIS) || engine.selectionBridged() !== true) return;
 		const text = async (mime: string) => new TextDecoder().decode(await engine.readSelection(mime, { maxBytes: 1 << 20 }) ?? new Uint8Array());

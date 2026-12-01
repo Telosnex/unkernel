@@ -9,7 +9,10 @@ Main (8-bit 4:2:0) and HEVC Main (8-bit 4:2:0; offered only where
 decoded; pictures read back as NV12, or, with guest GL's virtio-gpu
 device, exported as dmabufs that the host fills (Zero-copy output, below:
 mpv's `--hwdec=vaapi`). VP9 profile 0 encode where the page has a
-`VideoEncoder` for it (Encode, below: ffmpeg's `vp9_vaapi`). The link is
+`VideoEncoder` for it (Encode, below: ffmpeg's `vp9_vaapi`), with the
+guest camera's frames encoded without their pixels crossing where the app
+hands the camera's dma-bufs to the encoder (Camera to encoder, below:
+GStreamer's `v4l2src io-mode=dmabuf`). The link is
 `va/PROTOCOL.md`. State as of
 2026-11-25. Verified only on Chromium's software decoders (libvpx,
 FFmpeg's h264, dav1d) in headless Chromium: hardware decoders, HEVC's
@@ -24,7 +27,8 @@ app (ffmpeg, mpv) -> libva (Debian libva2 2.22) -> kw_drv_video.so (va/driver)
     -> or, exported: NV12 -> GpuRenderer.write -> the surface's virtio-gpu resources
        (textures in the renderer's WebGL2) -> sampled by the guest's GL (Mesa virgl)
     -> or, video processing into an exported BGRX surface: VideoFrame -> GpuRenderer.video
-    -> encode: NV12 (sent when it changed) or the host's decoded picture
+    -> encode: NV12 (sent when it changed), the host's decoded picture, or a camera
+       buffer's frame by id (the host's own copy of it, or the camera's VideoFrame)
        -> one WebCodecs VideoEncoder per VA encode context -> the chunk -> the coded buffer
        (texSubImage2D into the resource's texture, no CPU copy) -> the page's compositor
 ```
@@ -57,11 +61,13 @@ app (ffmpeg, mpv) -> libva (Debian libva2 2.22) -> kw_drv_video.so (va/driver)
   DestroyImage, Map/UnmapBuffer; ExportSurfaceHandle and video processing
   (NV12 to BGRX) where the host can fill exported surfaces (Zero-copy
   output). VP9 encode (Encode, below): VAEntrypointEncSlice, coded
-  buffers, SyncBuffer, MapBuffer2, PutImage (no scaling). No PutSurface
+  buffers, SyncBuffer, MapBuffer2, PutImage (no scaling); input surfaces
+  made from the app's dma-bufs (DRM PRIME 2; Camera to encoder). No PutSurface
   or subpictures; decode RT
   format YUV420 only (a 10-bit stream gets no surfaces: ffmpeg decodes it
   in software). `KWVA_LINK` picks the link (`vsock:2:1024` default, `tcp:`,
-  `unix:`); `KWVA_DEBUG=1` logs; errors go to stderr (`kwva: ...`, each
+  `unix:`); `KWVA_CAMERA=0` sends camera buffers' pixels; `KWVA_DEBUG=1`
+  logs; errors go to stderr (`kwva: ...`, each
   line once). Without a host (the option off, Node) vaInitialize fails
   silently (a line with `KWVA_DEBUG`). Built by `va/build.sh` (aarch64
   glibc, `$KW_BUILD/va/kw_drv_video.so`, `va-decode` and `va-encode`) or `va/build.sh
@@ -313,7 +319,8 @@ app (ffmpeg, mpv) -> libva (Debian libva2 2.22) -> kw_drv_video.so (va/driver)
   ...); copies and copyMs (VideoFrame.copyTo to NV12), framesHeld
   (VideoFrames not closed yet), framesHeldPeak, framesEvicted (copied
   because of the cap); and
-  `contexts`: per open context and the last 8 closed ones, its profile,
+  `camera` (with a camera: the frame store's ids, kept, taken, missed,
+  copyMs); `contexts`: per open context and the last 8 closed ones, its profile,
   size, codec string and whether it had a description, the configured
   hardwareAcceleration, what decodes as far as WebCodecs tells (`decoder`:
   from that preference and isConfigSupported's prefer-hardware and
@@ -323,7 +330,8 @@ app (ffmpeg, mpv) -> libva (Debian libva2 2.22) -> kw_drv_video.so (va/driver)
   decode latency, the frames' colour space as WebCodecs reports it
   (`colorSpace`) and the adapter's state (H.264: reorder, packaging; AV1:
   pictures decoded again, held, hidden); `encode`: pictures, chunks, key
-  frames, where the pixels came from (uploads, kept, decoded), recoveries
+  frames, where the pixels came from (uploads, kept, decoded; camera,
+  cameraFrames, cameraFallbacks by why; frameMs), recoveries
   and each encode context's codec string, rate control and latency),
   `status.encode`/`encodeModes`, `load()`, and the test hooks
   `inject()` and `setOptions()`). Not in snapshots: a restore drops the
@@ -429,6 +437,19 @@ driver offers no export and readback works as before.
   formats (ffmpeg's bgr0 frames need it); vaQueryVideoProcPipelineCaps
   points `caps` at the driver's arrays (ffmpeg passes it uninitialised).
   The host logs the conversion each stream asks for when it changes.
+- **Guest pixels** (`put`, PROTOCOL.md): an exported surface the app wrote
+  itself (vaPutImage, a derived image mapped for writing: ffmpeg's and
+  mpv's hwupload) gets those pixels in its resources: the driver sends its
+  store (NV12 or BGRX) at each write once the surface is exported, and
+  after the export of one holding them, waiting for the host's reply (the
+  write into the resource), so the app's commit that follows shows them.
+  mpv with software decoding and `--vo=dmabuf-wayland` takes that path
+  (swscale to bgr0, `[hwupload] upload bgr0 -> vaapi[bgr0]`, one BGRX
+  surface exported per pool entry): before `put` its window was black
+  (the driver kept the pixels in its store and the resource stayed as
+  the export left it, since kwva's first version). A 720p BGRX frame is
+  3.5 MiB through vsock; the guest's software decode and conversion cost
+  far more (Results).
 - **Frame lifetime** (`Held`): where the renderer can draw frames and
   `upload` is not "cpu", a decoder output is held uncopied and its picture
   is done at once; the first consumer decides: a `vpp` into an exported
@@ -603,6 +624,79 @@ codec-neutral (`VaEncoders`).
 - **Sizes**: any, odd too (641x361); VP9 surfaces are 64-aligned
   (ffmpeg's reconstructed surfaces, the context's size), the frame is the
   picture parameters' size; a resolution change is a new context.
+
+## Camera to encoder
+
+An encode input may be a dma-buf the app imports (vaCreateSurfaces with
+VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 and a VADRMPRIMESurfaceDescriptor;
+encode configs list DRM_PRIME_2 and VASurfaceAttribExternalBufferDescriptor):
+NV12, one layer of two planes or two layers of one (R8, GR88), LINEAR (or
+INVALID, taken as linear), each plane within its object; one surface per
+call. Its fds are dup'ed and mapped read-only at the first read; the
+surface is an encode input only (as a decode target, a video processing
+input, and for vaDeriveImage, vaPutImage and vaExportSurfaceHandle it is
+refused; vaGetImage reads the dma-buf). Where the dma-buf is a buffer of
+the guest's camera (kwcam; kernel/devices.md, Frame ids) laid out as its
+stream, the pixels need not cross: the host keeps the frames it wrote into
+the camera's buffers, and the driver names the frame instead.
+
+- **Identity**: each frame the host writes into a camera buffer gets a
+  fresh id (128 random bits) that the kernel keeps with the buffer
+  (`wasm_driver_camera_frame`'s third argument). At vaEndPicture of an
+  imported camera surface the driver asks the kernel (`KWCAM_IOC_FRAME` on
+  its own open of the camera device, with the surface's dma-buf) which
+  buffer it is and what it holds: only a buffer user space holds
+  (dequeued: the camera writes queued buffers only), mapped writable
+  nowhere (so no program changed it; a read-only mapping cannot be made
+  writable later) and with an id (not a black frame), whose stream is NV12
+  of the surface's size and layout, is named (`src.camera`,
+  va/PROTOCOL.md). An id names exactly the pixels written with it: a buffer
+  queued and refilled gets a new id, a new stream or a restore (a new host)
+  knows no old id, a frame the host has no more is refused. Then, and in
+  every other case, the driver reads the pixels from the dma-buf at that
+  vaEndPicture and sends them (with `why`), so the picture is the buffer's
+  whatever happens; the host's reply (one round trip) is what naming a
+  frame costs the guest.
+- **Host** (`CameraFrameStore`, js/core/camera.ts; js.md): on the camera
+  source's thread, which is the VA host's (the owner's in worker mode: the
+  frame mailbox and "camera-frame" messages carry each frame's id to the
+  worker's kernel). Nothing is kept until a driver first names a frame in
+  a stream (that one is refused, `not kept yet`); from then on each NV12
+  frame given to the guest is copied (a buffer of its own, never changed
+  while an encode holds it), the 16 newest at most (32 MiB), with the
+  camera's VideoFrame of the newest where the source has one whose planes
+  became those pixels exactly (js/web/camera.ts `lastFrame()`: a 4:2:0
+  frame of the stream's size; one clone held at most, so the camera
+  track's small frame pool is not drained). A named frame is encoded from
+  that VideoFrame (cloned, closed after its chunk) when its colour space is
+  the guest pixels' tag (BT.601 limited, as Chromium's fake camera's is),
+  else from the store's copy as NV12 tagged so: either way the encoder gets
+  the pixels the buffer got, and a stream mixing named and sent pictures is
+  alike to the encoder. A stop or start of the stream and the kernel's end
+  forget them and close the clone. `VaOptions.camera: false` keeps nothing
+  (the hello then says `camera: false`). On by default.
+- **Consumers** (2026-11-29, Debian trixie): GStreamer 1.26.2
+  (`GST_VA_ALL_DRIVERS=1`; its DMABuf caps need export, so guest GL on)
+  `v4l2src io-mode=dmabuf ! 'video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=NV12,width=640,height=480,framerate=30/1' ! vavp9enc`
+  imports each v4l2 buffer and takes the path, but 1.26's encoder leaks
+  every picture whose input is not VA memory (`gst_va_encode_picture_free`
+  returns early where `gst_va_buffer_peek_display()` of the raw buffer is
+  NULL, as for v4l2's dmabuf allocator: the raw buffer, the reconstruct
+  surface and the coded buffer stay; the same lookup makes it import every
+  frame again), so its reconstruct pool (15 surfaces) runs out at the 16th
+  picture and it crashes (SIGSEGV), on any VA driver. Fixed upstream in
+  main ("va: encoder: add GstVaDisplay to GstVaEncodePicture", cf6e6131,
+  2026-11-13), in no 1.26 release; up to `num-buffers=15` it runs. It also
+  holds its reference frames' inputs, so v4l2src needs more than 16
+  buffers (kwcam allows 32). ffmpeg's v4l2 input and Chromium map the
+  buffers (MMAP) and copy each frame, into a VA surface (`hwupload`) or
+  their own memory: no dma-buf reaches the driver, so they take the copy
+  path. Matching such copies by content was not done: it would still read
+  every frame in the guest (a hash of 0.45 to 1.4 MB) to save its send,
+  and a hash match is not identity. `va-encode -c /dev/video0`
+  (va/test/va-encode.c) does what GStreamer does (EXPBUF each buffer,
+  import it, encode each dequeued frame, queue it again after its sync):
+  the test tool and the demonstration.
 
 ## Adding a codec
 
@@ -779,7 +873,9 @@ codec-neutral (`VaEncoders`).
   the sampled frame against the CPU path's conversion of the same picture
   (`VaOptions.verify`, `vm.va.reference()`) within a mean difference of 2
   and 99% within 8 a channel; also on H.264, and with `upload: "cpu"`, all
-  on the CPU), `gpu-next` reported; `--vos`), `bgr0` (ffmpeg `scale_vaapi=
+  on the CPU; and `--hwdec=no`, software decoding hw-uploaded into BGRX
+  surfaces: no readback, a `put` for each frame, a sampled frame with many
+  colours; `--skip swupload`), `gpu-next` reported; `--vos`), `bgr0` (ffmpeg `scale_vaapi=
   format=bgr0,hwdownload` on VP9, H.264 and AV1 638x358 against swscale's
   conversion of the same NV12 with the matrix and ranges asked: PSNR at
   least 38 dB), `mpvfps` (`--vo=gpu` vaapi against vaapi-copy, and
@@ -794,6 +890,41 @@ codec-neutral (`VaEncoders`).
   pictures for it or 600 s); `--cpus N` (the SMP kernel in worker mode,
   the page cross-origin isolated) and `--mem MIB` for Firefox.
   `--mpv-env`/`--mpv-grep`, `--gst-env`/`--gst-grep` for debugging.
+- Camera to encoder: `test/va-camera.test.ts` (in `pnpm test:va`): the
+  store (fresh ids, nothing kept until asked, its own copies, at most 16,
+  the camera's VideoFrame of the newest only and closed when it goes, a
+  stop forgetting), the frame import writing each frame's id (none without
+  a store, for YUYV or from an older kernel's two arguments), the worker
+  mailbox carrying ids, and VaHost with a fake encoder that keeps every
+  frame's planes: frames named by id encoded bit for bit as the guest's
+  buffer got them (patternSource), from the camera's VideoFrame where its
+  colour is BT.601 limited and the store's copy where not, a frame named
+  twice, refusals that make no picture (not kept yet, gone after 16 newer,
+  another size, a new stream, a restore's new store, ids of the wrong
+  type, length, case or alphabet, a nonsense src), a missing context
+  failing by its notice, the driver's reasons counted, every VideoFrame
+  closed once. `node test/va/check.mjs --gl --camera --disk
+  $KW_BUILD/va/debian-va-apps.img --skip ...` (`--camera`: kwcam fed by
+  the page's camera, `createCamera()`, Chromium's fake device;
+  check-page.js `cameraSteps`, skipped with `--skip camera`): `va-encode -c`
+  at 640x480 and 1280x720, 90 frames, with the path and with
+  `KWVA_CAMERA=0`, with the buffers mapped writable, and once keeping each
+  frame raw (`-s`) to compare with the stream decoded in software (each
+  frame's PSNR against its own raw frame, the next and the one before: its
+  own must be the best within 0.5 dB, at least 30 dB, and at least 5
+  frames clearly distinct from both, so a wrong frame shows); GStreamer's
+  `v4l2src io-mode=dmabuf` into `vavp9enc` on and off (12 frames: the leak
+  above), its mmap io-mode and ffmpeg's v4l2 input with `hwupload` (the
+  copy path) for comparison; each judged by the host's counters (pictures
+  from camera frames, pixels sent and why). With `--gl` too (the wland
+  step's window; `--skip cammpv`): mpv on `av://v4l2:/dev/video0` plain
+  and with each raw format at 640x480 and 1280x720 on `--vo=gpu`
+  (`--profile=low-latency`, `--demuxer-lavf-o=input_format=F,video_size=S`;
+  judged: a picture by GPU resource, no `[autoconvert]` software
+  conversion but for yuyv422), and H.264 at 1280x720 into
+  `--vo=dmabuf-wayland` with `--hwdec=vaapi` and with software decoding:
+  the format ffmpeg's input picked, the conversions, the VO's
+  configurations, frames/s and the guest's CPU a frame.
 
 ## Results
 
@@ -1064,6 +1195,58 @@ encode, also in worker mode then) (2026-11-25).
   about 270 and 440 MB/s; ffmpeg's encode from testsrc2 is bounded by
   making the source in the guest. The host's encode itself is 4 to 8 ms
   a 720p frame and 12 ms a 1080p one (libvpx realtime).
+- Camera to encoder (2026-11-29, `check.mjs --gl --camera`, inline and
+  `--worker`, UP, i7-10700K, Chromium 151's fake camera at 640x480 and 20
+  fps feeding a 30 fps stream, libvpx; `va-encode -c`, 90 frames at 2
+  Mbit/s): all steps pass in both modes. Per picture, with the path /
+  with `KWVA_CAMERA=0` (the pixels read from the dma-buf and sent):
+
+  | | 640x480 | 1280x720 |
+  | --- | --- | --- |
+  | pictures named (of 90; the rest: 2 or 3 black frames, the first asked for) | 87, 86 from the camera's VideoFrame / 0 | 87, 85 / 0 |
+  | bytes into the host over vsock | 15 KiB (the 3 sent) / 450 KiB | 45 KiB / 1350 KiB |
+  | the guest's vaEndPicture, inline / worker | 0.62 / 0.99 ms; 0.75 / 0.87 ms | 0.62 / 1.46 ms; 0.80 / 1.97 ms |
+  | va-encode's guest CPU (bash `time`, user+sys), inline / worker | 1.8 / 1.1 ms; 0.7 / 1.0 ms | 0.8 / 2.2 ms; 0.8 / 1.7 ms |
+  | host: making the encoder's VideoFrame | 0.02 / 0.06 ms | 0.04 / 0.13 ms |
+  | host: the store's copy of each frame (every frame while armed) | 0.13 to 0.16 ms | 0.42 ms |
+  | frames/s | 30.2 / 30.1 | 30.2 / 30.2 |
+
+  (The guest CPU of a boot's first run includes the JIT's warm-up: the
+  640x480 inline row.) The frame rate is the camera stream's either way (va-encode waits for
+  each frame; the encode itself is 4 to 8 ms at 720p, above), so the gain
+  is the guest's and the link's work, not frames/s at 30 fps. Each decoded
+  frame against the raw frames va-encode kept: 51.9 dB at least against
+  its own, never closer to a neighbour, 14 of 45 clearly distinct from both
+  (the fake camera's 20 fps gives most frames twice). Mapped writable: 30
+  of 30 sent (`writable`). GStreamer 1.26.2 `v4l2src io-mode=dmabuf !
+  vavp9enc`, 12 frames: 9 named, 8 from the camera's VideoFrame; with
+  `KWVA_CAMERA=0`, its mmap io-mode and ffmpeg's `-f v4l2 ... -vf hwupload
+  -c:v vp9_vaapi`: every picture sent, 450 KiB each.
+- Software decoding into `--vo=dmabuf-wayland` (2026-11-29, `check.mjs
+  --gl --vos dmabuf-wayland`, inline, 60 frames of the 720p VP9 clip,
+  `--hwdec=no`): with the HEAD driver (no `put`) the window was black (the
+  sampled frame 1 colour, luma 0; 6 uploads, the exports' black), with
+  `put` the picture (362,533 colours, luma 93; 97 uploads); 2.7 frames/s,
+  the guest's CPU 360 ms a frame (libvpx, swscale to bgr0 and the copy),
+  against 11.6 with `--hwdec=vaapi` (the host decodes); 90 frames: 2.9
+  frames/s, 341 ms, 107 puts (369 MiB through vsock).
+- The camera in mpv (2026-11-29, `check.mjs --gl --camera`, inline,
+  Chromium's fake camera at 20 fps (the raw streams repeat frames to 30),
+  90 frames, `--untimed`, start-up included; frames/s and the guest's CPU a
+  frame, the second of two runs, the first within 12%): `--vo=gpu` on
+  Wayland plain gets yuv420p 640x480 (no `[autoconvert]`): 11.3 and 67.3
+  ms; with `--profile=low-latency
+  --demuxer-lavf-o=input_format=F,video_size=S` (yuv420p, nv12, yuyv422)
+  14.5, 15.4, 14.0 frames/s and 65.4, 59.2, 67.6 ms at 640x480, 9.0, 9.7,
+  8.4 and 109.1, 100.1, 115.8 ms at 1280x720; only yuyv422 converts in
+  software (`Converting yuyv422 -> yuv422p`). H.264 1280x720 into
+  `--vo=dmabuf-wayland`: `--hwdec=vaapi` (kwva decodes, scale_vaapi to bgr0
+  on the host) 16.2 frames/s, 39.6 ms (video processing on the CPU: the fake
+  camera's stream is BT.601, `colour`, 88 of 91); in software
+  (`HW-uploading to vaapi`, `Converting yuv420p -> bgr0`, a `put` a frame)
+  4.9 frames/s, 199.9 ms, a picture; the VO configured once either way (the stream's SPS no longer changes when the camera starts, js.md);
+  mpv says `No video PTS! Making something up` once, for the v4l2
+  demuxer's second packet (kernel/devices.md, Consumers), and plays on.
 - Firefox, Safari and WebKit not run: Playwright's WebKit (webkit-2388)
   does not start here (no GStreamer libraries), there is no Playwright
   Firefox, and neither has JSPI for the kernel (only the relay would run).
@@ -1152,8 +1335,23 @@ encode, also in worker mode then) (2026-11-25).
   layers, packed headers, 10-bit, ICQ/QVBR/AVBR. Colour: guest NV12 is
   tagged BT.601 limited whatever it is (VA says nothing). A key frame the
   host inserts after a recovery is not flagged in the app's packet. Only
-  Chromium's software encoder (libvpx) tried; hardware encoders,
-  GStreamer's `vavp9enc` and the real page not run.
+  Chromium's software encoder (libvpx) tried; hardware encoders and the
+  real page not run; GStreamer's `vavp9enc` only from videotestsrc and the
+  camera (30 frames from videotestsrc decode; its dmabuf import leaks,
+  Camera to encoder).
+- Camera to encoder: NV12 streams only (a YUYV buffer is not NV12: no id,
+  and the encoder would need a conversion; such apps convert into a
+  surface, the copy path); the surface must be the camera stream's size
+  and layout (no scaling or cropping: else `layout`, pixels sent). Naming a
+  frame costs one round trip at vaEndPicture. A device writing an exported
+  camera buffer is not tracked (kwcam's WRITABLE covers CPU mappings only;
+  nothing in this guest writes a foreign dma-buf). The store copies every
+  frame of a stream once something named one (0.1 to 0.4 ms a frame on
+  the host), also frames nobody names. Real cameras' VideoFrames (often
+  BT.709, or NV12 in GPU memory) take the store's copy unless their colour
+  space is BT.601 limited; only Chromium's fake camera tried. The page's
+  real camera and the dev server not checked by a script (only
+  `check.mjs --camera`, the fake device, inline and worker mode, UP).
 - libva needs a DRM display: without the virtio-gpu device (`?gpu=0`, the
   CLI) there is none. On a Wayland or X11 session libva may pick those
   backends first: `vainfo --display drm --device /dev/dri/renderD128`,

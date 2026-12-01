@@ -16,7 +16,7 @@
 // sign-extend), and without shader-f16 so does float16_t (arithmetic in
 // f32; f16<->u16 bitcasts become pack/unpack).
 
-use std::collections::HashMap;
+use crate::HashMap;
 
 fn inst(op: u32, operands: &[u32]) -> Vec<u32> {
 	let mut v = vec![((operands.len() as u32 + 1) << 16) | op];
@@ -101,13 +101,13 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 	const GLSL_PACK_HALF: u32 = 58;
 	const GLSL_UNPACK_HALF: u32 = 62;
 
-	let mut ty: HashMap<u32, Ty> = HashMap::new();
-	let mut consts: HashMap<u32, u32> = HashMap::new();
-	let mut stride: HashMap<u32, u32> = HashMap::new();
-	let mut offset: HashMap<(u32, u32), u32> = HashMap::new();
-	let mut binding: HashMap<u32, u32> = HashMap::new();
-	let mut set: HashMap<u32, u32> = HashMap::new();
-	let mut val_ty: HashMap<u32, u32> = HashMap::new();
+	let mut ty: HashMap<u32, Ty> = HashMap::default();
+	let mut consts: HashMap<u32, u32> = HashMap::default();
+	let mut stride: HashMap<u32, u32> = HashMap::default();
+	let mut offset: HashMap<(u32, u32), u32> = HashMap::default();
+	let mut binding: HashMap<u32, u32> = HashMap::default();
+	let mut set: HashMap<u32, u32> = HashMap::default();
+	let mut val_ty: HashMap<u32, u32> = HashMap::default();
 	let mut vars: Vec<(u32, u32)> = Vec::new(); // (var, pointee) storage buffers
 	let mut readonly: Vec<u32> = Vec::new();
 	let mut buffer_block: Vec<u32> = Vec::new();
@@ -201,7 +201,7 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 	let any_narrow = ty.keys().any(|&t| narrow_ty(t));
 	// Groups by binding.
 	let slot = |v: u32| (set.get(&v).copied().unwrap_or(0), binding.get(&v).copied().unwrap_or(u32::MAX));
-	let mut groups: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
+	let mut groups: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::default();
 	for &(v, p) in &vars {
 		groups.entry(slot(v)).or_default().push((v, p));
 	}
@@ -218,9 +218,13 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 			_ => *e,
 		})
 	};
-	let mut lowered: HashMap<u32, u32> = HashMap::new(); // original var -> group words var index
+	let mut lowered: HashMap<u32, u32> = HashMap::default(); // original var -> group words var index
 	let mut group_list: Vec<((u32, u32), Vec<u32>)> = Vec::new();
-	for (k, g) in &groups {
+	// By (set, binding): the new variables' order and ids are the output's.
+	let mut slots: Vec<(u32, u32)> = groups.keys().copied().collect();
+	slots.sort();
+	for k in &slots {
+		let g = &groups[k];
 		let needs_small = g.iter().any(|&(_, p)| contains(&ty, p, &|t| small(t) && (narrow_ty(t) || matches!(ty.get(&t), Some(Ty::Int(..))) || !has_f16), 0));
 		let distinct: Vec<u32> = {
 			let mut d: Vec<u32> = g.iter().map(|x| x.1).collect();
@@ -275,8 +279,8 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 	let pu = id();
 	let glsl_id = glsl.unwrap_or_else(&mut id);
 	let wvars: Vec<u32> = group_list.iter().map(|_| id()).collect();
-	let mut uconst: HashMap<u32, u32> = HashMap::new();
-	let mut typed_const: HashMap<(u32, u32), u32> = HashMap::new();
+	let mut uconst: HashMap<u32, u32> = HashMap::default();
+	let mut typed_const: HashMap<(u32, u32), u32> = HashMap::default();
 	drop(id);
 	let mut b = bound;
 	let mut new_id = move || {
@@ -287,7 +291,7 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 
 
 	// Byte pointers: id -> (words var, offset id (uint), pointee type)
-	let mut vptr: HashMap<u32, (u32, u32, u32)> = HashMap::new();
+	let mut vptr: HashMap<u32, (u32, u32, u32)> = HashMap::default();
 	let mut body: Vec<u32> = Vec::with_capacity(words.len() * 2);
 	let mut header_end = 0usize;
 	let mut first_fn_at = None;
@@ -792,7 +796,9 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 	for (v, i) in cs {
 		decl.extend(inst(OP_CONSTANT, &[u32t, i, v]));
 	}
-	for (&(t, v), &i) in &typed_const {
+	let mut tcs: Vec<((u32, u32), u32)> = typed_const.iter().map(|(&k, &i)| (k, i)).collect();
+	tcs.sort();
+	for ((t, v), i) in tcs {
 		decl.extend(inst(OP_CONSTANT, &[t, i, v]));
 	}
 	for &w in &wvars {

@@ -7,6 +7,7 @@
 // terminals' state is termtabs.ts's, the windows' wm.ts's.
 import { useSyncExternalStore } from "react";
 import type { KWError } from "./kw.ts";
+import type { TailscaleExitNodeStatus, TailscaleExitStatus, TailscaleState } from "./sdk.ts";
 
 export type State = "checking" | "loading" | "booting" | "running" | "halted" | "error";
 export type CheckResult = "pass" | "fail" | "warn" | "info";
@@ -16,7 +17,7 @@ export type CheckResult = "pass" | "fail" | "warn" | "info";
  * status, env, log and errors. guest, the old dialog's Guest tab, is an alias of storage.
  */
 export type Tab = "status" | "env" | "log" | "errors" | "keys" | "guest"
-	| "boot" | "distro" | "storage" | "network" | "display" | "desktop" | "session" | "about";
+	| "boot" | "distro" | "storage" | "network" | "display" | "serial" | "bluetooth" | "usb" | "desktop" | "session" | "about";
 
 export interface Check { id: string; label: string; r: CheckResult; value: string; note: string }
 
@@ -62,7 +63,7 @@ export interface WaylandState {
  * confirm only after a moment, so a key or a click meant for the terminal does not confirm it.
  * `icon`: the mark over the title, plain or with a badge (default: caution for `danger`, else plain).
  */
-export interface Ask { title: string; msg: string; ok: string; cancel?: string; danger?: boolean; url?: string; untrusted?: boolean; icon?: "mark" | "caution" | "error"; id: number }
+export interface Ask { title: string; msg: string; ok: string; cancel?: string; danger?: boolean; /** Only its two buttons answer: no Esc, y, n or Enter elsewhere. */ required?: boolean; url?: string; untrusted?: boolean; icon?: "mark" | "caution" | "error"; id: number }
 
 /**
  * The boot's progress (ui.ts drives it): what the top bar's boot indicator
@@ -145,9 +146,20 @@ export interface UiState {
 	fatal: { title: string; msg: string; hint: string } | null;
 	/** The toast (ui.toast()); `action`: its one button's label. */
 	toast: { msg: string; id: number; action?: string } | null;
+	/** The data disk's state in a few words (Settings, Storage: #data-status): where it is kept, or why it is not saved. */
 	dataStatus: string;
+	/** The state's details (its title: the store's name, what it holds), and its tone: warn (not saved), err (saves fail). */
+	dataDetail: { detail?: string; tone?: "warn" | "err" };
 	/** The data disk's blocks in use (non-zero, written at some point) and its size, in bytes; null: none. */
 	disk: { used: number; size: number; saved: boolean } | null;
+	/** The data disk is open in another tab and this tab runs without it (boot.ts claimDisk()): its Disk size is set there. */
+	diskElsewhere: boolean;
+	/**
+	 * This tab gave way to the one that has the data disk and the browser did
+	 * not close it: the card over the desktop (Overlays.tsx OtherTabCard), with
+	 * a note under its message ("" for none); null: no card.
+	 */
+	otherTab: string | null;
 	/** The safe-mode explanation in the Data disk section, or null. */
 	safeNote: string | null;
 	/**
@@ -170,6 +182,10 @@ export interface UiState {
 	/** The Font size option: "auto" or a size in px. */
 	fontPref: string;
 	fontSize: number;
+	theme: "auto" | "dark" | "light";
+	shownTheme: "dark" | "light";
+	termTheme: "auto" | "dark" | "light";
+	termGlass: "on" | "off";
 	/** The Copy diagnostics fallback text, shown when the clipboard is unavailable. */
 	copyText: string | null;
 	display: DisplayState;
@@ -178,6 +194,43 @@ export interface UiState {
 	launcher: boolean;
 	/** The Options as chosen (components/Options.tsx), read by nextSettings(). */
 	options: Options;
+	/** The guest's Tailscale node (tailscale.ts), shown in Settings, Network. */
+	tailscale: TailscaleView;
+}
+
+/**
+ * The Tailscale node as Settings shows it (tailscale.ts, from the client's
+ * status events). `state`: "off" (not this load), "blocked" (the option is
+ * on but config.ts tailscaleWhy says why not), "ask" (the page's URL asks to
+ * turn it on or change its server: off this boot until the user accepts,
+ * `askServer`), "loading" (its module loads
+ * or the kernel is being made), "failed" (it did not start: `error`), or the
+ * client's own state ("needs-login" with `authURL`, "running"...).
+ */
+export interface TailscaleView {
+	state: "off" | "blocked" | "ask" | "loading" | "failed" | TailscaleState;
+	/** With "ask": the login server the URL names. */
+	askServer?: string;
+	/** The interactive login's URL, while it waits for the user. */
+	authURL?: string;
+	/** The node's MagicDNS name, its addresses (IPv4 first), its home DERP region's name and the peers (online ones). */
+	name: string;
+	addresses: string[];
+	relay: string;
+	peers: number;
+	online: number;
+	/** The tailnet's other devices, by name: the IPv4 address, whether control says it is online (null: not said), the routes it offers beyond its addresses and whether it offers itself as an exit node. */
+	devices: { id: number; name: string; address: string; online: boolean | null; routes: string[]; exitNode: boolean }[];
+	/** The login server's name (Tailscale, or the host of ?tsserver=). */
+	server: string;
+	/** Why it is blocked or failed, or the last error control or DERP reported. */
+	error?: string;
+	/** A node identity is saved in this browser for this load's login server (tailscale.ts). */
+	saved: boolean;
+	/** The peers that offer themselves as exit nodes (offline ones too), by name; [] before the first netmap. */
+	exitNodes: TailscaleExitNodeStatus[];
+	/** The running node's exit node: the choice, the peer it names and whether it is usable (else why not); null with none chosen or no node. */
+	exitNode: TailscaleExitStatus | null;
 }
 
 export interface Options {
@@ -188,9 +241,13 @@ export interface Options {
 	verbose: "clear" | "keep";
 	display: "on" | "off";
 	sound: "on" | "off";
+	/** Microphone (?mic=0: off), with the sound card. */
+	mic: "on" | "off";
+	/** Camera (?cam=0: off). */
+	cam: "on" | "off";
 	append: string;
 	data: "on" | "off";
-	/** The data disk's size in GiB (?datasize=; config.ts DATA_SIZES). */
+	/** The data disk's size in GiB (?datasize=; config.ts dataSizeCap()). */
 	datasize: string;
 	root: "overlay" | "safe";
 	worker: "on" | "off";
@@ -206,6 +263,19 @@ export interface Options {
 	gl: "on" | "off";
 	/** Guest Vulkan (?vk=), Debian only; on by default where WebGPU is. */
 	vk: "on" | "off";
+	/** Tailscale (?tailscale=1), off by default; its login server, that server's key and the node's host name (?tsserver=, ?tsserverkey=, ?tshost=). */
+	tailscale: "on" | "off";
+	tsserver: string;
+	tsserverkey: string;
+	tshost: string;
+	/** A new Tailscale auth key typed in Settings ("": keep the saved one, if any). Not a setting: Reboot saves it in localStorage (tailscale.ts), never in the URL. */
+	tsauthkey: string;
+	/**
+	 * The Tailscale exit node ("": none): a peer's MagicDNS name, host name or 100.x address. Not a
+	 * setting: kept in localStorage per login server (tailscale.ts), applied at once to a node of this
+	 * load's server, else saved by Reboot for the server chosen.
+	 */
+	tsexit: string;
 }
 
 type Listener = () => void;

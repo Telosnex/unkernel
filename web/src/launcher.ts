@@ -72,7 +72,8 @@
 // main; an app with `community` enables community first (lazy in the image,
 // .agents/kernel/guest.md), once per guest.
 // An app whose `needs` the page cannot meet (?display=0, ?net=0, ?sound=0, a
-// kernel without the Wayland desktop) is listed
+// kernel without the Wayland desktop, a browser without Web Serial, fewer
+// CPUs than it needs) is listed
 // but disabled, with why; so is one whose `packages` leave out this boot's
 // distro (?distro=).
 import { createElement } from "react";
@@ -80,14 +81,15 @@ import { isPageApp, type AppDef, type AppDownload, type AppFiles, type Distro, t
 import { Installer } from "./components/Installer.tsx";
 import { getFile, getFiles, pushFile, pushFiles, type FileSpec } from "./download.ts";
 import { fmtMiB } from "./format.ts";
-import { cleanLine, InstallCancelled, packageParser, runInstall, showInstaller, type InstallCtl } from "./installer.ts";
+import { cancelInstall, cleanLine, InstallCancelled, packageParser, runInstall, showInstaller, type InstallCtl } from "./installer.ts";
 import { keyFor, PREFIX } from "./keys.ts";
 import { KW } from "./kw.ts";
 import { isHeld, isRunning, ui$ } from "./store.ts";
 import { selectTerminal } from "./terminals.ts";
-import type { KernelHandle } from "./sdk.ts";
+import { webBluetoothBlocker, webSerialBlocker, type KernelHandle } from "./sdk.ts";
 import { SUDO_SH } from "./sudo.ts";
 import { termWindow } from "./termtabs.ts";
+import { startTransfer } from "./transfers.ts";
 import { wm } from "./wm.ts";
 
 const DISTROS: Distro[] = ["alpine", "debian"];
@@ -142,8 +144,14 @@ export function unavailable(d: AppDef): string | null {
 	if (d.needs?.display && !KW.config.display) return "needs the display (off with ?display=0)";
 	if (d.needs?.net && !KW.config.net) return "needs the network (off with ?net=0)";
 	if (d.needs?.sound && !KW.config.sound) return "needs sound (off with ?sound=0)";
+	if (d.needs?.camera && !KW.config.cam) return "needs the camera (off with ?cam=0)";
+	if (d.needs?.cpus && KW.config.cpus < d.needs.cpus) return `needs ${d.needs.cpus} or more CPUs (Settings, Machine, CPUs; this boot has ${KW.config.cpus})`;
 	if (d.needs?.vk && !KW.config.vk) return `needs guest Vulkan (${KW.config.vkWhy ?? "off in Settings, Display and sound"})`;
 	if (d.needs?.wayland && KW.vm && !ui$().get().wayland.available) return "needs the Wayland desktop: this boot has no kwshm (?shm=0, or a session resumed from before the desktop)";
+	const noSerial = d.needs?.serial ? webSerialBlocker() : undefined;
+	if (noSerial) return `needs serial ports: ${noSerial}`;
+	const noBluetooth = d.needs?.bluetooth ? webBluetoothBlocker() : undefined;
+	if (noBluetooth) return `needs Bluetooth: ${noBluetooth}`;
 	const on = appDistros(d);
 	const g = KW.config.guest;
 	if (on && !(isDistro(g) && on.includes(g)))
@@ -387,11 +395,13 @@ async function fetchBundle(vm: KernelHandle, d: TerminalApp, dir: string, files:
 	ctl.stage("bundle", 0);
 	ctl.step("Downloading…");
 	ctl.log(`[installer] fetching ${files.length} files (${fmtMiB(size)}) to ${dir}`);
+	const rec = startTransfer({ kind: "download", name: `${files.length} files`, total: size, path: dir, app: d.id, cancel: () => cancelInstall(d.id) });
 	try {
 		await getFiles(files, {
 			servers: KW.config.wisp,
 			signal,
 			onProgress: (n) => {
+				rec.progress(n);
 				ctl.stage("bundle", Math.min(1, n / size));
 				ctl.step(`Downloading ${fmtMiB(n).replace(/ MiB$/, "")} of ${fmtMiB(size)}…`);
 			},
@@ -406,9 +416,11 @@ async function fetchBundle(vm: KernelHandle, d: TerminalApp, dir: string, files:
 		const msg = `pushed ${files.length} files (${fmtMiB(size)}, ${cached} from the browser cache) to ${dir} in ${((performance.now() - t0) / 1000).toFixed(1)} s`;
 		ctl.log(`[installer] ${msg}`);
 		ui.log(`[app] ${d.id}: ${msg}`, "h");
+		rec.finish();
 	} catch (e) {
 		await pushing.catch(() => {});
-		if (signal.aborted) throw new InstallCancelled();
+		if (signal.aborted) { rec.cancelled(); throw new InstallCancelled(); }
+		rec.fail(e);
 		const msg = (e as Error)?.message ?? String(e);
 		ctl.log(`[installer] ${msg}; the app fetches the rest itself`);
 		ui.log(`[app] ${d.id}: ${msg}; the guest fetches the rest instead`, "e");
@@ -455,12 +467,14 @@ async function prepare(vm: KernelHandle, d: TerminalApp, dir: string, ctl: Insta
 		ctl.stage(`get${i}`, 0);
 		ctl.step("Downloading…");
 		ctl.log(`[installer] fetching ${f.url}`);
+		const rec = startTransfer({ kind: "download", name, total: f.size ?? null, path, app: d.id, cancel: () => cancelInstall(d.id) });
 		try {
 			const t0 = performance.now();
 			const got = await getFile(f, {
 				servers: KW.config.wisp,
 				signal: AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)]),
 				onProgress: (n, total) => {
+					rec.progress(n, total);
 					if (total) ctl.stage(`get${i}`, n / total);
 					ctl.step(`Downloading ${fmtMiB(n).replace(/ MiB$/, "")}${total ? ` of ${fmtMiB(total)}` : " MiB"}…`);
 				},
@@ -475,8 +489,10 @@ async function prepare(vm: KernelHandle, d: TerminalApp, dir: string, ctl: Insta
 				`${((t1 - t0) / 1000).toFixed(1)} s to get, ${((performance.now() - t1) / 1000).toFixed(1)} s to push`;
 			ctl.log(`[installer] ${msg}`);
 			ui.log(`[app] ${d.id}: ${msg}`, "h");
+			rec.finish({ done: got.bytes.length });
 		} catch (e) {
-			if (signal.aborted) throw new InstallCancelled();
+			if (signal.aborted) { rec.cancelled(); throw new InstallCancelled(); }
+			rec.fail(e);
 			const msg = (e as Error)?.message ?? String(e);
 			ctl.log(`[installer] ${name}: ${msg}; the app fetches it itself`);
 			ui.log(`[app] ${d.id}: ${name}: ${msg}; the guest fetches it instead`, "e");

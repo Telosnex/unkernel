@@ -5,7 +5,9 @@
 // --ozone-platform=wayland and dark mode; Mesa's EGL (libegl1,
 // libegl-mesa0), which the package does not pull in, lets its GPU process
 // run on guest GL (virgl), else it renders in software (.agents/web.md,
-// Wayland desktop). The largest app here: about 700 MiB installed, 180 MiB
+// Wayland desktop). libva (libva2, libva-drm2), which it loads but does not
+// depend on, lets it decode video on VA-API (kwva), else it decodes in
+// software. The largest app here: about 700 MiB installed, 180 MiB
 // to download (the image's package lists, 2026-11-22), and it wants the
 // page's 2 GiB of memory; its window maps 10 to 14 s after the start.
 // It runs in a session bus of its own (dbus-run-session), else it logs a
@@ -41,7 +43,7 @@ export default {
 	icon: { svg: '<path d="M3.7 6.42A10 10 0 0 1 20.98 7.6H12a4.4 4.4 0 0 0-3.81 6.6Z"/><path opacity=".75" d="M20.98 7.6a10 10 0 0 1-9.66 14.38l4.49-7.78A4.4 4.4 0 0 0 12 7.6Z"/><path opacity=".5" d="M11.32 21.98A10 10 0 0 1 3.7 6.42l4.49 7.78a4.4 4.4 0 0 0 7.62 0Z"/><circle cx="12" cy="12" r="3.4"/>' },
 	colors: ["#60a5fa", "#1e3a8a"],
 	needs: { net: true, wayland: true },
-	packages: { debian: ["chromium", "libegl1", "libegl-mesa0", "fonts-liberation", "dbus-daemon"] },
+	packages: { debian: ["chromium", "libegl1", "libegl-mesa0", "libva2", "libva-drm2", "fonts-liberation", "dbus-daemon"] },
 	// Read when it launches (run.sh): the scale for the workspace then.
 	get commands() {
 		return [`dbus-run-session -- chromium --no-first-run --no-default-browser-check --disable-background-networking${scaleFlag()}`];

@@ -12,10 +12,16 @@
 // existing ones.
 
 import type { DiskSpec, DiskState, NetSpec, SkippedDisk } from "./devices.ts";
+import type { NetTunnelConfig } from "./net-tunnel.ts";
 import type { DistroInfo } from "./distro.ts";
 import type { DisplayMode, DisplaySize } from "./display.ts";
 import type { SoundEvent, SoundFormat, SoundState } from "./sound.ts";
+import type { CameraFormat } from "./camera.ts";
+import type { CameraCodec } from "./camera-pixels.ts";
 import type { ShmCall, ShmCallResult, ShmInfo, ShmPlace } from "./shm.ts";
+import type { SerialDown, SerialUp } from "./serial.ts";
+import type { BtDown, BtUp } from "./bluetooth.ts";
+import type { UsbFromWorker, UsbToWorker } from "./usb.ts";
 import type { GpuInit, GpuReply, GpuRequest } from "./gl-gpu.ts";
 import type { ExitKind } from "./kernel.ts";
 import type { BootProgress, InstanceStats } from "./instance.ts";
@@ -48,6 +54,14 @@ export interface WorkerBootSpec {
 	/** The distro image as a read-only disk spec (CreateKernelOptions.distro), the first disk. */
 	distro?: DiskSpec;
 	net?: NetSpec;
+	/**
+	 * The net spec's `tailscale` runs on the owner (it is not in `net`): the
+	 * worker's NetStack gets a RemoteTunnel (net-tunnel.ts) configured with
+	 * this (the tunnel as it was at boot, so its ranges are claimed from the
+	 * first packet), whose packets cross as "tunnel" messages both ways and
+	 * its later routes and names as "tunnel-config".
+	 */
+	netTunnel?: NetTunnelConfig;
 	/** Milliseconds between stats snapshots while running. */
 	statsIntervalMs: number;
 	/** Milliseconds the owner took to load and compile the kernel, when it did (the worker's stats report it). */
@@ -60,10 +74,37 @@ export interface WorkerBootSpec {
 	display?: boolean | DisplaySize;
 	/** A sound card: the sink's preferred rate, whether the owner wants "sound-wake"/"sound-chunk", and an optional shared PCM ring. */
 	sound?: false | { rate?: number; chunks: boolean; ring?: SharedArrayBuffer };
+	/** Capture on the sound card: through the capture ring (sound-in-ring.ts) if given, else "sound-in-pcm" messages. */
+	soundIn?: false | { ring?: SharedArrayBuffer };
+	/**
+	 * A camera: frames through the mailbox (camera.ts CameraFrames) if given, else "camera-frame" messages;
+	 * the compressed formats the owner's source makes, whose chunks come through the chunk ring
+	 * (camera-chunks.ts) if given, else as "camera-chunk" messages.
+	 */
+	camera?: false | { frames?: SharedArrayBuffer; compressed?: CameraCodec[]; chunks?: SharedArrayBuffer };
 	/** A vsock device: the worker's kernel passes packets ("vsock" both ways); the protocol runs on the owner. */
 	vsock?: boolean;
 	/** kwshm: the worker's kernel offers it and runs the owner's "shm" calls (the copies happen there). */
 	shm?: boolean;
+	/**
+	 * kwserial: the ports the worker's kernel offers. The ports themselves
+	 * (SerialHost, the backends) are the owner's; "serial" batches carry the
+	 * kernel's requests there and the ports' answers back, in order.
+	 */
+	serial?: number;
+	/**
+	 * kwbt: the worker's kernel offers it. The controller (BluetoothHost and
+	 * the controller object) is the owner's; "bt" batches carry the kernel's
+	 * packets there and the controller's back, in order.
+	 */
+	bluetooth?: boolean;
+	/**
+	 * kwusb: the root hub's ports. The devices' end (UsbHost) runs in the
+	 * worker, next to the kernel; the owner's UsbRemote sends attach and
+	 * detach requests and answers the calls of backends it keeps ("usb"
+	 * both ways, usb.ts).
+	 */
+	usb?: number;
 	/**
 	 * virtio-gpu (gpu option): the device model runs in the worker, next to
 	 * the kernel; 2D frames come as the display's. "virgl": with 3D, whose
@@ -90,6 +131,11 @@ export interface WorkerBootSpec {
 	 * the spec and checks them against it, as inline.
 	 */
 	restore?: KernelSnapshot;
+	/**
+	 * The vsock connections (`guestPort:hostPort`) the restored kernel keeps:
+	 * those of the host file systems the owner serves again (MountTable.restore()).
+	 */
+	vsockKeep?: string[];
 	/** Sample guest pcs (CreateKernelOptions.profile); the worker starts the sampler thread itself. */
 	profile?: ProfileOptions;
 }
@@ -120,8 +166,10 @@ export type ToWorker =
 	/**
 	 * An operation on disk `index` (built order), answered by "disk-result":
 	 * "detach" stops its saves, waits for the one in flight and closes its
-	 * store (before the owner replaces the store); "export" returns its
-	 * content as kwsparse parts (CowDisk.exportParts(): Blobs).
+	 * store (an OpfsDisk: lets the requests in flight finish, flushes and
+	 * closes its files; later ones fail), before the owner replaces the
+	 * store; "export" returns its content as kwsparse parts
+	 * (CowDisk.exportParts(), OpfsDisk.exportParts(): Blobs).
 	 */
 	| { t: "disk"; id: number; index: number; op: "detach" | "export" }
 	/** Evdev calls, in order (EVDEV_OP triples). */
@@ -139,12 +187,28 @@ export type ToWorker =
 	 * `at` (performance.timeOrigin + performance.now() on the owner).
 	 */
 	| { t: "sound-queued"; seq: number; frames: number; at: number }
+	/** Captured mono samples at `rate` for the guest (without the capture ring; transferred). */
+	| { t: "sound-in-pcm"; data: Float32Array; rate: number }
+	/** A camera frame for the stream numbered `gen` (without the frame mailbox; transferred), with its id where the owner keeps frames (16 bytes). */
+	| { t: "camera-frame"; gen: number; data: Uint8Array; id?: Uint8Array }
+	/** A compressed stream's chunk for the stream numbered `gen` (without the chunk ring; transferred), pushed at `at` (camera-chunks.ts CHUNK_CLOCK). */
+	| { t: "camera-chunk"; gen: number; data: Uint8Array; key: boolean; at: number }
 	/** Shared transport: the owner wrote into the control block while the kernel waited idle. */
 	| { t: "kick" }
 	/** vsock packets for the guest (header and payload each; transferred), in order; the shared transport puts them in its ring instead (worker-shared.ts). */
 	| { t: "vsock"; packets: Uint8Array[] }
+	/** netTunnel: IPv4 packets from the tunnel for the guest (transferred), in order. */
+	| { t: "tunnel"; packets: Uint8Array[] }
+	/** netTunnel: the tunnel's address, routes, names and exit node DNS servers, whenever they change. */
+	| { t: "tunnel-config"; config: NetTunnelConfig }
 	/** A kwshm call (shm.ts) for the worker's ShmDevice; answered by "shm-result" with the same rid. */
 	| { t: "shm"; rid: number; call: ShmCall }
+	/** kwserial, the ports' end (the owner's SerialHost) to the kernel's (SerialDevice.receive()), in order. */
+	| { t: "serial"; ops: SerialUp[] }
+	/** kwbt, the controller's end (the owner's BluetoothHost) to the kernel's (BluetoothDevice.receive()), in order. */
+	| { t: "bt"; ops: BtUp[] }
+	/** kwusb: the owner's UsbRemote to the worker's UsbHost, in order (data transferred). */
+	| { t: "usb"; m: UsbToWorker }
 	/** virtio-gpu 3D: the renderer's capsets and formats (or why there is none). */
 	| { t: "gpu-init"; init?: GpuInit; error?: string }
 	/** virtio-gpu 3D: the answer to a "gpu" request with that rid (a readback's bytes transferred). */
@@ -202,8 +266,20 @@ export type FromWorker =
 	| { t: "sound-chunk"; seq: number; format: SoundFormat; data: Uint8Array }
 	/** Sound ring: it became non-empty; the owner drains it into onChunk (and onState, in the ring's order). */
 	| { t: "sound-wake" }
+	/** The capture stream's state changed (the owner's source pulls while it runs). */
+	| { t: "sound-in-state"; state: SoundState; event: SoundEvent }
+	/** The guest started streaming (`format`) or stopped (null); `gen` numbers the starts (the owner's frames carry it). */
+	| { t: "camera-state"; format: CameraFormat | null; gen: number }
+	/** A compressed stream (numbered `gen`) wants a key frame next: the guest asked, or chunks were dropped on this side. */
+	| { t: "camera-key"; gen: number }
+	/** The guest changed a compressed stream's bitrate or key interval (`format` has them). */
+	| { t: "camera-controls"; format: CameraFormat; gen: number }
 	/** vsock packets from the guest (transferred), in order; posted from inside the import once 64 KiB or 64 packets are waiting, else per microtask. */
 	| { t: "vsock"; packets: Uint8Array[] }
+	/** netTunnel: the guest's IPv4 packets for the tunnel (source rewritten; transferred), in order, posted like "vsock". */
+	| { t: "tunnel"; packets: Uint8Array[] }
+	/** netTunnel: the guest set its network up again (a DHCP discover): the owner configures its tunnel address again. */
+	| { t: "tunnel-reset" }
 	/** virtio-gpu 3D: a command for the owner's renderer (data transferred), answered by "gpu-reply" when it has a rid. */
 	| { t: "gpu"; req: GpuRequest; rid?: number }
 	/** virtio-gpu 3D: the guest's first 3D use: load the renderer if it is not loaded or loading ("gpu-init" follows). */
@@ -212,6 +288,12 @@ export type FromWorker =
 	| { t: "gpu-reset" }
 	/** The kernel's kwvsock started (VsockDevice onInit). */
 	| { t: "vsock-ready"; guestCid: number; rxMax: number }
+	/** kwserial, the kernel's requests (SerialDevice) to the owner's SerialHost.receive(), in order (write data transferred). */
+	| { t: "serial"; ops: SerialDown[] }
+	/** kwbt, the kernel's packets (BluetoothDevice) to the owner's BluetoothHost.receive(), in order (data transferred). */
+	| { t: "bt"; ops: BtDown[] }
+	/** kwusb: the worker's UsbHost to the owner's UsbRemote: results, backend calls, state (data transferred). */
+	| { t: "usb"; m: UsbFromWorker }
 	/**
 	 * The answer to "shm": the result (read's bytes transferred), or the
 	 * ShmError's code and message. After "shm-share", an info result also
@@ -234,9 +316,10 @@ export type FromWorker =
 	/**
 	 * A "snapshot" with `commit` at the kernel's consistent point, its disks
 	 * durable: the snapshot (memory transferred) for the owner to commit; the
-	 * kernel waits for "snapshot-commit".
+	 * kernel waits for "snapshot-commit". `vsockIn`: the vsock packets the
+	 * worker had delivered to the kernel by then, of those the owner sent.
 	 */
-	| { t: "snapshot-held"; id: number; snapshot: KernelSnapshot }
+	| { t: "snapshot-held"; id: number; snapshot: KernelSnapshot; vsockIn: number }
 	/**
 	 * The answer to "snapshot": the snapshot (its memory transferred; none
 	 * after "snapshot-held", whose snapshot it confirms), or why it failed

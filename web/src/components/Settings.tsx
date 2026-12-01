@@ -7,11 +7,18 @@
 //   kernel command line;
 // - Distro: the image, safe mode;
 // - Storage (the old Guest tab's name opens it): the data disk option, its
-//   state, the safe-mode note and its actions (Export, Import, Reset, Safe
-//   mode);
-// - Network: Wisp, and the preview of the guest's web servers;
+//   size, its state with the site's storage quota (StorageQuota.tsx), the
+//   safe-mode note and its actions (Export, Import, Reset, Safe mode);
+// - Network: Wisp, Tailscale (TailscaleSettings.tsx: set up, or the node's
+//   status, its exit node, the login server and keys; tailscale.ts), and the
+//   preview of the guest's web servers;
 // - Display and sound: display, guest GL, sound, the terminal font size (at
 //   once);
+// - Serial ports: Web Serial devices for /dev/ttyACM0..3 (at once:
+//   serial.ts);
+// - Bluetooth: the guest's adapter and the browser's BLE devices (at once:
+//   bluetooth.ts);
+// - USB devices: WebUSB devices on the guest's root hub (at once: usb.ts);
 // - Desktop: the wallpaper and its dim and blur (at once, DesktopSettings.tsx);
 // - Session: suspend in the background, ask before closing;
 // - Keyboard: the shortcuts (keys.ts COMMANDS), under the keyboard the
@@ -25,23 +32,35 @@
 // the document, as the old dialog's were.
 import { useRef, useState } from "react";
 import { KW } from "../kw.ts";
+import { connectSerial, disconnectSerial, useSerial } from "../serial.ts";
+import { addBluetoothDevice, forgetBluetoothDevice, parseUuids, setBluetoothAdapter, setBluetoothUuids, useBluetooth, type AdapterId, type BluetoothView } from "../bluetooth.ts";
+import { connectUsb, disconnectUsb, useUsb } from "../usb.ts";
+import { deviceAddress, formatAddress, type SerialPortState, type UsbPortState } from "../sdk.ts";
+import { launch } from "../launcher.ts";
+import { bluetoothShell } from "../apps/tools/bluetooth.ts";
+import { serialTerminal } from "../apps/tools/serialmon.ts";
 import { lastPreviewPort, openPreview, previewSupported } from "../preview.ts";
 import { APPLE, CHORD, COMMANDS, DIALOG_KEYS, PREFIX, directKeys, keyFor } from "../keys.ts";
-import { useStore, type Tab } from "../store.ts";
+import { ui$, useStore, type Tab } from "../store.ts";
+import { exitPending } from "../tailscale.ts";
 import { AboutInfo } from "./About.tsx";
 import { AppShell, H3, K, type SectionDef } from "./AppShell.tsx";
 import { Keyboard } from "./KeysHud.tsx";
 import { DesktopSettings } from "./DesktopSettings.tsx";
-import { DiskIcon, DisplayIcon, KeysIcon, LayersIcon, MemIcon, PauseIcon, PreviewIcon, Triangle, WallpaperIcon } from "./icons.tsx";
-import { DisplayOptions, DistroOptions, FontSize, MachineOptions, NetworkOptions, SessionOptions, StorageOptions } from "./Options.tsx";
+import { BluetoothIcon, DiskIcon, DisplayIcon, KeysIcon, LayersIcon, MemIcon, PauseIcon, PlugIcon, PreviewIcon, Triangle, UsbIcon, WallpaperIcon } from "./icons.tsx";
+import { DisplayOptions, DistroOptions, FontSize, MachineOptions, NetworkOptions, SessionOptions, StorageOptions, TermGlass, TermTheme } from "./Options.tsx";
+import { TailscaleSettings } from "./TailscaleSettings.tsx";
 
 const SECTIONS: SectionDef[] = [
 	{ id: "boot", name: "Machine", icon: <MemIcon size={14} />, desc: "The virtual machine and the kernel. Applied when you reboot." },
 	{ id: "distro", name: "Distro", icon: <LayersIcon />, desc: "The root file system the guest boots. Applied when you reboot." },
 	{ id: "storage", name: "Storage", icon: <DiskIcon size={14} />, desc: "The data disk: /data and your changes to the root, kept in this browser." },
 	{ id: "network", name: "Network", icon: <PreviewIcon size={14} />, desc: "The guest's internet, and its web servers in a browser window." },
-	{ id: "display", name: "Display and sound", icon: <DisplayIcon size={14} />, desc: "The guest's devices (applied when you reboot) and the terminal's font." },
-	{ id: "desktop", name: "Desktop", icon: <WallpaperIcon size={14} />, desc: "The wallpaper and the console after boot. Applied at once." },
+	{ id: "display", name: "Display and sound", icon: <DisplayIcon size={14} />, desc: "The guest's devices (applied when you reboot), and the terminal's font and colours (at once)." },
+	{ id: "serial", name: "Serial ports", icon: <PlugIcon />, desc: "This browser's serial devices as the guest's /dev/ttyACM ports. Applied at once." },
+	{ id: "bluetooth", name: "Bluetooth", icon: <BluetoothIcon />, desc: "The guest's Bluetooth adapter, and the devices it can find. Applied at once." },
+	{ id: "usb", name: "USB devices", icon: <UsbIcon />, desc: "This browser's USB devices on the guest's USB ports. Applied at once." },
+	{ id: "desktop", name: "Desktop", icon: <WallpaperIcon size={14} />, desc: "The theme, the wallpaper and the console after boot. Applied at once." },
 	{ id: "session", name: "Session", icon: <PauseIcon size={14} />, desc: "Saving the running system when the tab is hidden or closed." },
 	{ id: "keys", name: "Keyboard", icon: <KeysIcon />, desc: <>Shortcuts work anywhere: {PREFIX}, then a key.</> },
 	{ id: "about", name: "About", icon: <Triangle size={12} /> },
@@ -50,7 +69,8 @@ const SECTIONS: SectionDef[] = [
 const SETTING_SECTION: Record<string, Tab> = {
 	mem: "boot", cpus: "boot", worker: "boot", jit: "boot", verbose: "boot", append: "boot",
 	distro: "distro", root: "distro", data: "storage", datasize: "storage", wisp: "network",
-	display: "display", gl: "display", vk: "display", sound: "display", autosuspend: "session", askleave: "session",
+	tailscale: "network", tsserver: "network", tsserverkey: "network", tshost: "network",
+	display: "display", gl: "display", vk: "display", sound: "display", mic: "display", cam: "display", autosuspend: "session", askleave: "session",
 };
 
 /** The sections whose options differ from this boot's settings. */
@@ -59,6 +79,7 @@ function changedSections(): Set<Tab> {
 	const out = new Set<Tab>();
 	for (const k of new Set([...Object.keys(next), ...Object.keys(cur)]))
 		if (next[k] !== cur[k] && SETTING_SECTION[k]) out.add(SETTING_SECTION[k]);
+	if (ui$().get().options.tsauthkey.trim() || exitPending(ui$().get().options)) out.add("network"); // a new auth key or exit node, no setting (ui.ts reboot())
 	return out;
 }
 
@@ -77,7 +98,10 @@ export function Settings() {
 				: id === "distro" ? <DistroOptions />
 				: id === "storage" ? <Storage />
 				: id === "network" ? <Network />
-				: id === "display" ? <><DisplayOptions /><H3>Terminal</H3><FontSize /></>
+				: id === "display" ? <><DisplayOptions /><H3>Terminal</H3><FontSize /><TermTheme /><TermGlass /></>
+				: id === "serial" ? <SerialPorts />
+				: id === "bluetooth" ? <BluetoothSettings />
+				: id === "usb" ? <UsbDevices />
 				: id === "desktop" ? <DesktopSettings />
 				: id === "session" ? <SessionOptions />
 				: id === "keys" ? <KeysHelp />
@@ -110,6 +134,8 @@ function Network() {
 	return (
 		<>
 			<NetworkOptions />
+			<H3>Tailscale</H3>
+			<TailscaleSettings />
 			<H3>Guest web servers</H3>
 			<PreviewOpen />
 		</>
@@ -118,15 +144,13 @@ function Network() {
 
 function DataDisk() {
 	const ui = KW.ui!;
-	const status = useStore((s) => s.dataStatus);
 	const safeNote = useStore((s) => s.safeNote);
 	const file = useRef<HTMLInputElement>(null);
 	const safe = KW.config.root === "initramfs";
 	return (
 		<>
-			<p id="data-status" className="text-muted">{status}</p>
-			<p id="data-safe-note" hidden={!safeNote} className="mt-2 border-l-2 border-warn pl-3 text-fg">{safeNote}</p>
-			<div className="mt-3 flex flex-wrap gap-2">
+			<p id="data-safe-note" hidden={!safeNote} className="mb-3 border-l-2 border-warn pl-3 text-fg">{safeNote}</p>
+			<div className="flex flex-wrap gap-2">
 				<button id="data-export" type="button" className="btn btn-sm" title="Download /data as a .kwsparse.gz file" onClick={() => ui.dataExport()}>Export</button>
 				<button id="data-import" type="button" className="btn btn-sm" title="Replace /data with an exported file"
 					onClick={async () => { if (await ui.dataImport() && file.current) { file.current.value = ""; file.current.click(); } }}>Import…</button>
@@ -136,6 +160,182 @@ function DataDisk() {
 					onClick={() => ui.safeModeToggle()}>{safe ? "Leave safe mode" : "Safe mode"}</button>
 				<input ref={file} type="file" id="data-file" accept=".gz,.kwsparse,application/gzip,application/octet-stream" hidden
 					onChange={(e) => { const f = e.currentTarget.files?.[0]; if (f) ui.dataImport(f); }} />
+			</div>
+		</>
+	);
+}
+
+/** What a port is doing, in a few words. */
+export function serialUse(p: SerialPortState): string {
+	if (p.error && !p.guestOpen) return p.error;
+	if (p.hungUp) return "hung up: the program using it should close it";
+	if (!p.guestOpen) return "not in use";
+	const c = p.config;
+	if (p.phase !== "open" || !c) return "opening";
+	return `in use, ${c.baudRate} ${c.dataBits}${c.parity[0]!.toUpperCase()}${c.stopBits}${c.flowControl === "hardware" ? " RTS/CTS" : ""}`;
+}
+
+/** Web Serial devices on the guest's /dev/ttyACM0..3 (serial.ts); applied at once, outside the Options form. */
+function SerialPorts() {
+	const v = useSerial();
+	if (v.why) return <p id="serial-status" className="text-muted">Serial devices are not available: {v.why}.</p>;
+	const attached = v.ports.filter((p) => p.attached);
+	const full = v.running && attached.length === v.ports.length;
+	return (
+		<>
+			<p id="serial-status" className="text-muted">
+				A USB serial device (an ESP32, an Arduino) for the guest: Connect, pick it, then use its <code className="text-fg">/dev/ttyACM</code> port in the guest
+				(<code className="text-fg">picocom -b 115200 /dev/ttyACM0</code>, esptool, arduino-cli). Ports allowed here before come back at the next boot.
+			</p>
+			{attached.length > 0 && (
+				<ul id="serial-ports" className="mt-3 flex flex-col gap-1.5">
+					{attached.map((p) => (
+						<li key={p.slot} id={`serial-port-${p.slot}`} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+							<code className="text-fg">{p.device}</code>
+							<span className="text-muted">{p.info?.label ?? "serial port"}</span>
+							<span className="mr-auto text-[11.5px] text-faint">{serialUse(p)}</span>
+							<button type="button" className="btn btn-sm" title={`picocom on ${p.device} in a terminal (the Serial Monitor app; it installs picocom the first time)`}
+								onClick={() => void launch(serialTerminal(p.device))}>Terminal</button>
+							<button type="button" className="btn btn-sm" title="Detach it from the guest (a program using it sees a hangup) and forget it"
+								onClick={() => void disconnectSerial(p.slot)}>Disconnect</button>
+						</li>
+					))}
+				</ul>
+			)}
+			<div className="mt-3 flex flex-wrap items-center gap-2">
+				<button id="serial-connect" type="button" className="btn btn-sm" disabled={!v.running || full}
+					title={!v.running ? "Once the system runs" : full ? "Every port has a device; disconnect one first" : "Pick a serial device for the guest"}
+					onClick={() => connectSerial()}>Connect…</button>
+			</div>
+		</>
+	);
+}
+
+/** The guest's adapter in a few words. */
+function btStatus(v: BluetoothView): string {
+	const name = v.adapters.find((a) => a.id === v.adapter);
+	if (v.adapter === "off") return "Off: the guest has no Bluetooth adapter.";
+	if (name?.why) return `${name.label}: not available here (${name.why}).`;
+	if (!v.running || !v.state) return "Attached once the system runs.";
+	const s = v.state;
+	if (!s.attached) return s.error ? `Not attached: ${s.error}.` : "Attaching…";
+	const parts = [s.open ? "powered on" : "powered off"];
+	if (v.scanning) parts.push("scanning");
+	if (v.connected.length) parts.push(`${v.connected.length} connected`);
+	return `hci0: ${s.label ?? "Bluetooth"}${v.address ? ` (${v.address})` : ""}, ${parts.join(", ")}.`;
+}
+
+/** The guest's Bluetooth (bluetooth.ts): its adapter and Browser Bluetooth's devices; applied at once, outside the Options form. */
+function BluetoothSettings() {
+	const v = useBluetooth();
+	const [uuids, setUuids] = useState(v.uuids);
+	if (v.why) return <p id="bt-status" className="text-muted">Bluetooth is not available: {v.why}.</p>;
+	const browser = v.adapter === "browser" && !v.adapters.find((a) => a.id === "browser")?.why;
+	const typed = parseUuids(uuids);
+	return (
+		<>
+			<p className="text-muted">
+				A BLE device (a sensor, a heart rate strap, a micro:bit, a board's BLE UART) for the guest, through this browser's Bluetooth: Add device…, pick it,
+				then scan and connect in the guest (<code className="text-fg">bluetoothctl</code>, Python's bleak). Only devices added here can be found.
+			</p>
+			<p id="bt-status" className={`mt-2 text-[11.5px] ${v.state?.error && !v.state.attached ? "text-warn" : "text-faint"}`}>{btStatus(v)}</p>
+			{browser && v.unavailable && <p className="mt-1 text-[11.5px] text-warn">The browser sees no Bluetooth adapter on this computer, or it is turned off.</p>}
+			<div className="mt-3 flex flex-col gap-1.5">
+				<div className="flex items-baseline justify-between gap-3 text-[11.5px] text-faint">
+					<label htmlFor="bt-adapter">Adapter</label>
+					<span>applies at once</span>
+				</div>
+				<select id="bt-adapter" value={v.adapter} onChange={(e) => setBluetoothAdapter(e.currentTarget.value as AdapterId)} className="field h-8 w-full min-w-0 px-2 text-[12.5px]">
+					{v.adapters.map((a) => <option key={a.id} value={a.id} disabled={!!a.why}>{a.label}{a.why ? ` — ${a.why}` : ""}</option>)}
+				</select>
+			</div>
+			{browser && (
+				<>
+					{v.devices.length > 0 && (
+						<ul id="bt-devices" className="mt-3 flex flex-col gap-1.5">
+							{v.devices.map((d, i) => (
+								<li key={d.id} id={`bt-device-${i}`} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+									<span className="text-fg">{d.name || "Unnamed device"}</span>
+									<span className="mr-auto text-[11.5px] text-faint">
+										{v.connected.includes(d.id) ? "connected" : d.seen ? `in range${d.rssi !== undefined ? `, ${d.rssi} dBm` : ""}` : "not connected"}
+									</span>
+									<button type="button" className="btn btn-sm" disabled={!v.running}
+										title={!v.running ? "Once the system runs" : "bluetoothctl in a terminal, connected to this device (the Bluetooth app; it installs BlueZ the first time)"}
+										onClick={() => void launch(bluetoothShell(formatAddress(deviceAddress(d.id))))}>Terminal</button>
+									<button type="button" className="btn btn-sm" title="Take it from the guest (a connection drops) and from this site's Bluetooth permissions"
+										onClick={() => void forgetBluetoothDevice(d.id)}>Forget</button>
+								</li>
+							))}
+						</ul>
+					)}
+					<div className="mt-3 flex flex-wrap items-center gap-2">
+						<button id="bt-add" type="button" className="btn btn-sm" disabled={!v.running}
+							title={!v.running ? "Once the system runs" : "Pick a Bluetooth device for the guest"}
+							onClick={() => addBluetoothDevice()}>Add device…</button>
+						<button id="bt-terminal" type="button" className="btn btn-sm" disabled={!v.running}
+							title={!v.running ? "Once the system runs" : "bluetoothctl in a terminal (the Bluetooth app; it installs BlueZ the first time)"}
+							onClick={() => void launch(bluetoothShell())}>Terminal</button>
+					</div>
+					<div className="mt-3 flex flex-col gap-1.5">
+						<label htmlFor="bt-uuids" className="text-[11.5px] text-faint">Custom service UUIDs</label>
+						<input id="bt-uuids" type="text" autoCapitalize="off" autoComplete="off" spellCheck={false} placeholder="6e400001-b5a3-f393-e0a9-e50e24dcca9e, ffe0"
+							value={uuids} onChange={(e) => { const t = e.currentTarget.value; setUuids(t); setBluetoothUuids(t); }}
+							aria-describedby="bt-uuids-note" className="field h-8 w-full min-w-0 px-2.5 text-[12.5px]" />
+						<small id="bt-uuids-note" aria-live="polite" className={`text-[11.5px] ${typed.bad.length || typed.blocked.length ? "text-warn" : "text-faint"}`}>
+							{typed.bad.length ? `Not a UUID: ${typed.bad.join(", ")}. `
+								: typed.blocked.length ? `Blocked by the browser (a page cannot use it): ${typed.blocked.join(", ")}. `
+								: ""}
+							A device's services the guest may use besides the standard ones (and Nordic UART, ffe0, fff0): 16-bit (ffe0) or full UUIDs, comma or space separated.
+							Asked for at the next Add device; add a device again for its new services.
+						</small>
+					</div>
+				</>
+			)}
+		</>
+	);
+}
+
+/** What a USB device is doing, in a few words. */
+export function usbUse(p: UsbPortState): string {
+	if (p.phase !== "connected") return p.error ?? "opening";
+	const parts = [`${p.speed ?? "?"} speed`];
+	parts.push(p.configuration ? (p.claimed.length ? `in use (interface${p.claimed.length > 1 ? "s" : ""} ${p.claimed.join(", ")})` : "configured") : "not configured yet");
+	if (p.hidden.length) parts.push(`interface${p.hidden.length > 1 ? "s" : ""} ${p.hidden.join(", ")} kept by the browser`);
+	if (p.runs === "owner") parts.push("on the page's thread");
+	if (p.error) parts.push(p.error);
+	return parts.join(", ");
+}
+
+/** WebUSB devices on the guest's root hub (usb.ts); applied at once, outside the Options form. */
+function UsbDevices() {
+	const v = useUsb();
+	if (v.why) return <p id="usb-status" className="text-muted">USB devices are not available: {v.why}.</p>;
+	const attached = v.ports.filter((p) => p.attached);
+	const full = v.running && attached.length === v.ports.length;
+	return (
+		<>
+			<p id="usb-status" className="text-muted">
+				A USB device for the guest (a phone for adb or fastboot, a board in DFU mode, a debug probe, an FTDI, CP210x or CH340 adapter, an SDR): Connect, pick it, and
+				the guest sees it as its own (<code className="text-fg">lsusb</code>, libusb programs, <code className="text-fg">/dev/ttyUSB0</code> for serial adapters).
+				Keyboards, drives, cameras and sound devices stay with the browser. Devices allowed here before come back at the next boot.
+			</p>
+			{attached.length > 0 && (
+				<ul id="usb-ports" className="mt-3 flex flex-col gap-1.5">
+					{attached.map((p) => (
+						<li key={p.slot} id={`usb-port-${p.slot}`} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+							<code className="text-fg">port {p.slot + 1}</code>
+							<span className="text-muted">{p.info?.label ?? "USB device"}</span>
+							<span className="mr-auto text-[11.5px] text-faint">{usbUse(p)}</span>
+							<button type="button" className="btn btn-sm" title="Unplug it from the guest and forget it"
+								onClick={() => void disconnectUsb(p.slot)}>Disconnect</button>
+						</li>
+					))}
+				</ul>
+			)}
+			<div className="mt-3 flex flex-wrap items-center gap-2">
+				<button id="usb-connect" type="button" className="btn btn-sm" disabled={!v.running || full}
+					title={!v.running ? "Once the system runs" : full ? "Every port has a device; disconnect one first" : "Pick a USB device for the guest"}
+					onClick={() => connectUsb()}>Connect…</button>
 			</div>
 		</>
 	);

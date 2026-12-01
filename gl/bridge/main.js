@@ -7,6 +7,7 @@
 // ?module=URL; ?renderer=relay&relay=ws://HOST:PORT/ is the stand-in that
 // relays to a native server (README.md). ?wait=strict: the wasm renderer
 // answers busy waits as vtest does (gl/wasm/kw_virgl.h, KW_VIRGL_STRICT_WAIT).
+// ?ubo=N: the wasm renderer sees at most N uniform blocks per stage.
 import { MUX, encode, decode, connect } from "./mux.js";
 import { RelayRenderer } from "./relay.js";
 
@@ -74,6 +75,24 @@ function countedGL(gl) {
   });
 }
 
+// ?ubo=N: the renderer gets a wrapper of the context that reports at most N
+// uniform blocks per stage and 2N combined and bindings, as a host with
+// fewer than this one has: ANGLE on D3D11 (Chrome on Windows) has 12.
+function uboLimitedGL(gl, n) {
+  const caps = {
+    [gl.MAX_VERTEX_UNIFORM_BLOCKS]: n, [gl.MAX_FRAGMENT_UNIFORM_BLOCKS]: n,
+    [gl.MAX_COMBINED_UNIFORM_BLOCKS]: 2 * n, [gl.MAX_UNIFORM_BUFFER_BINDINGS]: 2 * n,
+  };
+  return new Proxy(gl, {
+    get(t, p) {
+      const val = t[p];
+      if (typeof val !== "function") return val;
+      if (p === "getParameter") return (k) => (k in caps ? Math.min(caps[k], t.getParameter(k)) : t.getParameter(k));
+      return val.bind(t);
+    },
+  });
+}
+
 // The wasm renderer: one WebGL2 context on an OffscreenCanvas, which the
 // renderer never draws to (every frame goes to its own framebuffers and back
 // by readback), so the default framebuffer is as small as it gets.
@@ -86,7 +105,8 @@ async function wasmRenderer() {
   });
   if (!gl) throw new Error("no WebGL2");
   gl.canvas.addEventListener("webglcontextlost", () => log("error: the WebGL2 context was lost"));
-  return new Module.virgl.Renderer(params.has("glcheck") ? checkedGL(gl) : params.has("glcount") ? countedGL(gl) : gl,
+  const host = params.has("ubo") ? uboLimitedGL(gl, Number(params.get("ubo"))) : gl;
+  return new Module.virgl.Renderer(params.has("glcheck") ? checkedGL(host) : params.has("glcount") ? countedGL(host) : host,
     { strictWaits: params.get("wait") === "strict" });
 }
 

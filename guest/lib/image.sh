@@ -49,14 +49,15 @@
 # between), with a warning.
 # A distro may name a warm set too: what the first commands a user types
 # after the prompt read ($KW_WARM_SCRIPT, set by its build.sh; Debian:
-# apt's binaries, libraries and srcpkgcache.bin), recorded in
+# apt's binaries and libraries), recorded in
 # guest/distro/NAME/warm-files by the same KW_DISTRO_TRACE=1 run (a second
-# traced boot that runs the script; the boot set's files and paths matching
-# $KW_WARM_EXCLUDE, a list of globs, left out; small files first, then
-# those over 1 MiB), plus $KW_WARM_FILES (files no offline trace reaches).
+# traced boot that runs the script; the boot set's files left out; small
+# files first, then those over 1 MiB), plus $KW_WARM_FILES (files no
+# offline trace reaches), without paths matching $KW_WARM_EXCLUDE (a list
+# of globs, applied to a recorded list too).
 # Its data follows the boot set's, also without tails in the packed inode,
 # and the header's `background` (the end of its data, rounded up to 1 MiB)
-# lets the SDK fetch it once the boot is done. No list: no warm set.
+# lets the SDK fetch it once the guest first reads in it. No list: no warm set.
 # It starts with the distro header (its format: js/core/distro.ts), in the
 # 1024 bytes before the superblock that erofs leaves unused, so the SDK
 # knows how much of it to fetch ahead over HTTP: an image of at most
@@ -211,9 +212,10 @@ distro_erofs() {
 	if [ -s "$boot" ]; then
 		for n in $KW_BOOT_FILES; do grep -qxF "$n" "$boot" || echo "$n" >> "$boot"; done
 		# The warm set without what the boot set has (a recorded list may
-		# be older than boot-files), plus its extra files.
+		# be older than boot-files or $KW_WARM_EXCLUDE), plus its extra files.
 		if [ -s "$warm" ] || [ -n "$KW_WARM_FILES" ]; then
-			{ cat "$warm" 2>/dev/null; printf '%s\n' $KW_WARM_FILES; } | awk 'NR == FNR { b[$0]; next } $0 != "" && !($0 in b) && !s[$0]++' "$boot" - > "$warm.tmp"
+			{ cat "$warm" 2>/dev/null; printf '%s\n' $KW_WARM_FILES; } | awk 'NR == FNR { b[$0]; next } $0 != "" && !($0 in b) && !s[$0]++' "$boot" - |
+				python3 -I -c 'import fnmatch, sys; g = sys.argv[1].split(); [print(p) for p in sys.stdin.read().split("\n") if p and not any(fnmatch.fnmatchcase(p, x) for x in g)]' "$KW_WARM_EXCLUDE" > "$warm.tmp"
 			mv "$warm.tmp" "$warm"
 		fi
 	fi
@@ -256,7 +258,7 @@ warm_files_header() {
 	printf '%s\n' "# What the first commands after the prompt read in the $1 image (the" \
 		"# warm set: KW_WARM_SCRIPT in its build.sh), past the boot set: these" \
 		"# files follow boot-files in $1.erofs, and the SDK fetches them in the" \
-		"# background once the boot is done (guest/lib/image.sh). Recorded by" \
+		"# background once the guest reads one (guest/lib/image.sh). Recorded by" \
 		"# KW_DISTRO_TRACE=1 guest/build.sh distro $1; do not edit by hand."
 }
 

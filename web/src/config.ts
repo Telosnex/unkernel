@@ -18,6 +18,31 @@
 //   ?net=0                             no network device (else: the Wisp server(s), default:
 //                                      the project's)
 //   ?wisp=<url>[,<url>...] | ?wisp=0   Wisp servers to race (0 = no network device)
+//   ?tailscale=1                       join a tailnet too (default off; with the network only): the
+//                                      guest reaches the tailnet's 100.x addresses (the page leaves
+//                                      the SDK's acceptRoutes as it is) through a Tailscale node on this page, its
+//                                      WireGuard relayed over DERP WebSockets, and the peers reach
+//                                      the guest; everything else still goes through Wisp (the SDK's
+//                                      NetSpec.tailscale, tailscale.ts). Its code is a chunk of its
+//                                      own, fetched only then. Without an auth key or a saved node,
+//                                      the login is interactive (Settings, Network shows the link).
+//                                      The auth key and the node's keys are never settings: they
+//                                      stay in localStorage TAILSCALE_KEY (tailscale.ts), never in
+//                                      the URL, each kept for the login server it belongs to and
+//                                      used only with that one. Not with a ?tsserver= this page
+//                                      cannot reach (tailscaleBlocker(): not http(s), or plain http
+//                                      from an https page, which browsers block as mixed content).
+//                                      Unlike other settings, the URL alone does not turn it on or
+//                                      change its server: a ?tailscale=, ?tsserver= or
+//                                      ?tsserverkey= that would differ from the saved settings
+//                                      keeps Tailscale off this load (Config.tailscaleAsk; the options
+//                                      show the saved ones), and the page asks whether to save the
+//                                      URL's and reboot.
+//   ?tsserver=<url>                    its login (coordination) server, default Tailscale's
+//                                      (headscale: its server_url)
+//   ?tsserverkey=mkey:<hex>            that server's public key, which the page cannot fetch from
+//                                      headscale (its /key answers without CORS)
+//   ?tshost=<name>                     the node's host name (default the SDK's, unkernel)
 //   ?routes=0                          URL only: plain HTTP to the hosts of DEFAULT_ROUTES goes
 //                                      through Wisp too (default: answered with fetch() from
 //                                      their CORS mirrors, the SDK's fetchRoutes(); net.ts)
@@ -28,21 +53,32 @@
 //                                      during boot the newest one shows on the transient line)
 //   ?data=0                            no data disk. By default (when IndexedDB exists) the data
 //                                      disk, an ext4 fs labelled kwdata, is attached as /dev/wda
-//                                      and kept in IndexedDB (data.ts); the guest's root is an
+//                                      and kept in OPFS in worker mode, else in IndexedDB
+//                                      (?datastore=; data.ts); the guest's root is an
 //                                      overlay whose changes live on it. Its template is the
 //                                      kernel bundle's section unkernel.datadisk. One tab at a
-//                                      time: another tab gets an unsaved in-memory copy.
+//                                      time: another tab gets an unsaved in-memory copy (IndexedDB)
+//                                      or no data disk (OPFS).
 //                                      KW.exportData(), KW.importData(file), KW.resetData() (also
 //                                      buttons in Settings). Hiding or leaving the page and
 //                                      Reboot ask the guest to sync first (KW.sync(), the SDK's
 //                                      sync()).
+//   ?datastore=idb|opfs                this load only: where the data disk is kept. Default: opfs
+//                                      (the SDK's OpfsDisk, extent files in the origin private
+//                                      file system, written by the kernel worker with synchronous
+//                                      handles) in worker mode where OPFS works (a secure context,
+//                                      navigator.storage.getDirectory), else idb (IndexedDB, the
+//                                      only store on the page's thread, ?worker=0, and on plain
+//                                      http). A saved IndexedDB disk is offered for migration
+//                                      once (boot.ts, Data disk migration).
 //   ?datasize=<GiB>                    the data disk's size, 4 (the default, the template's) to
 //                                      1024: a new disk is made this large, a saved one grows to
 //                                      it at the next boot without a suspended session to resume
 //                                      (it never shrinks), and the guest's /init grows /data to
-//                                      fill it. Space in IndexedDB is used only as /data fills;
-//                                      the size is clamped to the browser's quota for the page
-//                                      (Settings, Storage: Disk size; DATA_SIZES, dataSizeCap()).
+//                                      fill it. The browser's storage is used only as /data fills;
+//                                      the size is clamped to what the disk can fill: the browser's
+//                                      quota for the page less the site's other data (Settings,
+//                                      Storage: Disk size, any whole GiB up to that; dataSizeCap()).
 //   ?display=0                         no display. By default the guest gets /dev/fb0 (kwfb,
 //                                      640x480), and a canvas over the terminal shows it while a
 //                                      program has it open (try `glimmer`). Nothing is
@@ -52,6 +88,22 @@
 //                                      (js/web/audio.ts; try `glimmer`). Nothing runs until a
 //                                      program plays; what ended before the first tap or key
 //                                      press (the last 10 s) plays then.
+//   ?mic=0                             no capture on the sound card. By default (with the sound
+//                                      card) hw:0,0 also records (/dev/snd/pcmC0D0c, /dev/dsp
+//                                      reads) from the microphone (js/web/audio-in.ts; try
+//                                      `arecord` from alsa-utils): the browser asks for it only
+//                                      when a guest program starts recording, and lets it go
+//                                      when the program closes the device; silence until then
+//                                      and when refused.
+//   ?cam=0                             no camera. By default the guest has /dev/video0 (kwcam,
+//                                      V4L2: YUYV and NV12 up to 1280x720 at 30 fps, and H.264
+//                                      that the browser encodes where its VideoEncoder can) showing
+//                                      the user's camera (js/web/camera.ts; try `v4l2-ctl` from
+//                                      v4l-utils, ffmpeg, or a browser in the guest): the browser
+//                                      asks for it only when a guest program starts streaming,
+//                                      and lets it go when the program stops; black frames until
+//                                      then and when refused. A resumed session keeps the camera
+//                                      it was saved with.
 //   ?distro=<name> | ?distro=none     the distro image to boot (default debian, else the first;
 //                                      an unknown name boots the default and says so; none: no
 //                                      image, the base shell). Its changes to the root
@@ -167,7 +219,7 @@
 //                                      off or automation drives the browser (navigator.webdriver,
 //                                      off by default there); read in autohide.ts
 //   ?simulate=nojspi,oom,lowmem        URL only: fake a failure (for tests)
-import { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB, glUrl, kernelSmpUrl, kernelUrl, vkShaderUrl, webCpuBlocker } from "./sdk.ts";
+import { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB, glUrl, kernelSmpUrl, kernelUrl, opfsBlocker, vkShaderUrl, webCpuBlocker } from "./sdk.ts";
 import { distros as DISTROS } from "virtual:unkernel-kernel";
 import { autoSuspendDefault, parseAutoSuspend } from "./autosuspend.ts";
 
@@ -208,18 +260,24 @@ export const DEFAULT_ROUTES: Readonly<Record<string, string>> = Object.freeze({
 /** The project's source, linked from About and the boot notes. */
 export const REPO = "https://github.com/pithings/unkernel";
 
-/** The data disk sizes Settings offers, in GiB; the first is the default (the template's size). */
-export const DATA_SIZES: readonly number[] = [4, 8, 16, 32, 64];
-export const DATA_SIZE_DEFAULT = DATA_SIZES[0]!;
+/** The data disk's default size in GiB (the template's), also the smallest. */
+export const DATA_SIZE_DEFAULT = 4;
+/** The largest size Settings offers where the browser reports no quota, in GiB. */
+export const DATA_SIZE_UNCAPPED = 64;
 
 /**
- * The largest data disk size in GiB for a storage quota in bytes
- * (navigator.storage.estimate(); undefined: none known): the quota rounded
- * down, but at least the default and the saved disk's size (`have`, GiB),
- * since a disk never shrinks.
+ * The largest data disk size in GiB the site's storage can hold, from
+ * navigator.storage.estimate() (`est`; undefined, or no quota: none known,
+ * Infinity) and the bytes the data disk itself keeps there (`stored`, part
+ * of `usage`; 0 where unknown): the quota less the site's other data
+ * (usage - stored), rounded down to whole GiB, but at least the default and
+ * the saved disk's size (`have`, GiB), since a disk never shrinks. A larger
+ * disk would fail its writes with EIO once the quota is used up.
  */
-export function dataSizeCap(quota: number | undefined, have = 0): number {
-	return quota === undefined ? Infinity : Math.max(DATA_SIZE_DEFAULT, have, Math.floor(quota / 1073741824));
+export function dataSizeCap(est: { quota?: number; usage?: number } | undefined, stored = 0, have = 0): number {
+	if (est?.quota === undefined) return Infinity;
+	const other = Math.max(0, (est.usage ?? 0) - stored);
+	return Math.max(DATA_SIZE_DEFAULT, have, Math.floor(Math.max(0, est.quota - other) / 1073741824));
 }
 
 /** ?datasize=: whole GiB from 4 to 1024, else the default. */
@@ -240,7 +298,7 @@ export const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init";
 /** localStorage: the saved settings (the header above), a JSON object of strings. */
 export const SETTINGS_KEY = "kw.settings";
 /** The settings' names. ?net=0 is read as ?wisp=0 and never saved. */
-export const SETTING_NAMES: readonly string[] = ["mem", "append", "net", "wisp", "jit", "verbose", "display", "sound", "data", "datasize", "distro", "root", "worker", "shared", "cpus", "autosuspend", "askleave", "gl", "vk"];
+export const SETTING_NAMES: readonly string[] = ["mem", "append", "net", "wisp", "jit", "verbose", "display", "sound", "mic", "cam", "data", "datasize", "distro", "root", "worker", "shared", "cpus", "autosuspend", "askleave", "gl", "vk", "tailscale", "tsserver", "tsserverkey", "tshost"];
 
 /** The saved settings ({} where there are none or localStorage refuses). */
 export function loadSettings(): Record<string, string> {
@@ -292,20 +350,45 @@ export interface Config {
 	cmdlineGiven: boolean;
 	/** The guest network device (?net=0 or ?wisp=0 removes it). */
 	net: boolean;
-	/** ?wisp= servers, or null for the SDK's DEFAULT_WISP_SERVERS. */
+	/** ?wisp= servers, or null for net.ts DEFAULT_WISP_SERVERS. */
 	wisp: string[] | null;
 	/** Plain-HTTP hosts answered with fetch(): DEFAULT_ROUTES, or null with ?routes=0. */
 	routes: Record<string, string> | null;
+	/** The Tailscale option (?tailscale=1; off by default). */
+	tailscaleParam: boolean;
+	/** This load joins a tailnet (the option, with the network, where tailscaleBlocker() allows): the spec's parts that are settings, else null. */
+	tailscale: TailscaleSettings | null;
+	/** Why this load does not join although the option asks for it (no network, a login server it cannot reach), or null. */
+	tailscaleWhy: string | null;
+	/**
+	 * The URL's Tailscale settings where they would turn it on or change its
+	 * login server or key against the saved settings: not applied, and
+	 * Tailscale stays off this load (tailscale.ts asks the user; the
+	 * options show the saved settings), else null.
+	 */
+	tailscaleAsk: { server: string; settings: Record<string, string> } | null;
+	/** ?tsserver=, ?tsserverkey=, ?tshost= as given ("" for none). */
+	tsServer: string;
+	tsServerKey: string;
+	tsHost: string;
 	/** kwemu's JIT tier (?jit=0 turns it off). */
 	jit: boolean;
 	/** A display, /dev/fb0 (on unless ?display=0). */
 	display: boolean;
 	/** A sound card, played with Web Audio (on unless ?sound=0). */
 	sound: boolean;
+	/** Capture on the sound card from the microphone (on unless ?mic=0; only with the sound card). */
+	mic: boolean;
+	/** A camera (kwcam, /dev/video0) showing the user's camera (on unless ?cam=0). */
+	cam: boolean;
 	/** Attach the data disk (?data=0 turns it off). */
 	data: boolean;
 	/** The data disk's size in GiB (?datasize=; DATA_SIZE_DEFAULT): openDataDisk()'s `size`. */
 	dataSizeGiB: number;
+	/** Where this load keeps the data disk (?datastore=, datastoreFor()): OPFS in worker mode where it works, else IndexedDB. boot.ts may still fall back to IndexedDB (OPFS refused, a migration that did not fit). */
+	datastore: "idb" | "opfs";
+	/** Why this load keeps it in IndexedDB although OPFS would be the default or ?datastore=opfs asks for it, or null. */
+	datastoreWhy: string | null;
 	/** ?root=initramfs: safe mode (kw.root=initramfs) for this boot, else null. */
 	root: "initramfs" | null;
 	/** The kernel runs in a Web Worker (with the data disk, network, display, input and sound): ?worker=1, or more than one CPU. */
@@ -386,6 +469,61 @@ export interface Config {
 	coarse: boolean;
 	mobileUA: boolean;
 	fontSize: number;
+}
+
+/** The Tailscale settings (never the auth key or the node's keys: tailscale.ts keeps those). */
+export interface TailscaleSettings {
+	/** The login server, or undefined for Tailscale's. */
+	controlURL?: string;
+	/** Its public key ("mkey:<hex>"), or undefined to fetch it (GET /key). */
+	controlPublicKey?: string;
+	/** The node's host name, or undefined for the SDK's default. */
+	hostname?: string;
+}
+
+/** Tailscale's coordination server, the SDK's default (the login server field's placeholder). */
+export const TAILSCALE_DEFAULT_SERVER = "https://controlplane.tailscale.com";
+/** The SDK's default host name for the node. */
+export const TAILSCALE_DEFAULT_HOST = "unkernel";
+
+/** The login server a ?tsserver= value names, as the page compares and keys them: its origin ("" is Tailscale's). */
+export function tailscaleServerOrigin(server: string): string {
+	try {
+		const u = new URL(server.trim() || TAILSCALE_DEFAULT_SERVER);
+		return u.protocol === "http:" || u.protocol === "https:" ? u.origin : server.trim();
+	} catch {
+		return server.trim();
+	}
+}
+
+/** The Tailscale settings that the URL alone may not change (Config.tailscaleAsk). */
+const TS_GUARDED = ["tailscale", "tsserver", "tsserverkey"];
+
+/** Hosts a browser lets an https page reach over plain http and ws (potentially trustworthy origins). */
+const isLoopback = (h: string) => /^(localhost|.+\.localhost|127(\.\d{1,3}){3}|\[::1\])$/i.test(h);
+
+/**
+ * Why this page cannot join a tailnet through `server` (the login server,
+ * "" for Tailscale's) with that server key ("" for none), or null: not an
+ * http(s) URL, plain http from an https page (the browser blocks the page's
+ * request for the server's key and its WebSockets to the server and to a
+ * DERP server it embeds as mixed content; loopback hosts excepted), or a
+ * key that is not "mkey:" and 64 hex digits.
+ */
+export function tailscaleBlocker(server: string, key: string, pageProtocol: string = location.protocol): string | null {
+	if (server) {
+		let u: URL;
+		try {
+			u = new URL(server);
+		} catch {
+			return `the login server ${server} is not a URL`;
+		}
+		if (u.protocol !== "http:" && u.protocol !== "https:") return `the login server ${server} is not an http(s) URL`;
+		if (pageProtocol === "https:" && u.protocol === "http:" && !isLoopback(u.hostname))
+			return `this page is https and the login server ${server} plain http, which browsers block (mixed content): give its https URL`;
+	}
+	if (key && !/^mkey:[0-9a-f]{64}$/i.test(key)) return "the login server key is not mkey: and 64 hex digits";
+	return null;
 }
 
 /** The distros whose Mesa has the virgl driver (Alpine's has none). */
@@ -497,6 +635,19 @@ function takeOnce(key: string): string | null {
 	}
 }
 
+/**
+ * Where a load keeps the data disk: ?datastore=idb, else OPFS in worker mode
+ * where opfsBlocker() lets it (an OPFS disk needs the kernel worker's
+ * synchronous file handles), else IndexedDB; with why when it is not OPFS
+ * for a reason other than the URL's.
+ */
+export function datastoreFor(param: string | null, worker: boolean, blocker: string | null = opfsBlocker()): { datastore: "idb" | "opfs"; why: string | null } {
+	if (param === "idb") return { datastore: "idb", why: null };
+	if (!worker) return { datastore: "idb", why: param === "opfs" ? "OPFS needs worker mode (this load runs the kernel on the page's thread)" : null };
+	if (blocker) return { datastore: "idb", why: blocker };
+	return { datastore: "opfs", why: null };
+}
+
 const isCoarse = (): boolean => typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
 const isMobileUA = (): boolean => typeof navigator !== "undefined" && /Android|iPhone|iPad|Mobi/i.test(navigator.userAgent);
 /** A touch device or a mobile user agent (Config.mobile). */
@@ -564,6 +715,26 @@ export function readConfig(search: string = location.search, saved: Record<strin
 	const vkParam = vkAsked ? params.get("vk") === "1" : true;
 	const vkBlocked = vkBlocker();
 	const vkWhy = !vkParam ? null : vkBlocked ?? (VK_DISTROS.includes(distro?.name ?? "none") ? null : `guest Vulkan needs ${VK_DISTROS.join(" or ")}, not ${distro?.name ?? "the base shell"}`);
+	// Tailscale: off by default, and only with the network. The URL may turn it off, but turning it
+	// on or changing its login server or key needs the user (tailscaleAsk): such a load starts no node.
+	const tsOn = (p: { get(k: string): string | null }) => p.get("tailscale") === "1";
+	const tsTarget = (p: { get(k: string): string | null }) => `${tailscaleServerOrigin(p.get("tsserver") ?? "")} ${(p.get("tsserverkey") ?? "").trim()}`;
+	const savedParams = new URLSearchParams(saved);
+	let tailscaleAsk: Config["tailscaleAsk"] = null;
+	if (tsOn(params) && TS_GUARDED.some((k) => url.has(k)) && (!tsOn(savedParams) || tsTarget(params) !== tsTarget(savedParams))) {
+		tailscaleAsk = { server: (params.get("tsserver") ?? "").trim(), settings: Object.fromEntries([...TS_GUARDED, "tshost"].flatMap((k) => (params.has(k) ? [[k, params.get(k)!]] : []))) };
+		for (const k of TS_GUARDED) {
+			if (savedParams.has(k)) params.set(k, savedParams.get(k)!);
+			else params.delete(k);
+		}
+	}
+	const tailscaleParam = params.get("tailscale") === "1";
+	const tsServer = (params.get("tsserver") ?? "").trim().replace(/\/+$/, "");
+	const tsServerKey = (params.get("tsserverkey") ?? "").trim();
+	const tsHost = (params.get("tshost") ?? "").trim();
+	const tailscaleWhy = !tailscaleParam ? null : wispParam === "0" ? "the network is off" : tailscaleBlocker(tsServer, tsServerKey);
+	// The data disk's store: this load's URL only (not a setting).
+	const store = datastoreFor(url.get("datastore"), workerParam || cpus > 1);
 	return {
 		settings: Object.fromEntries(params),
 		kernelUrl: pageRef(kernelUrl),
@@ -583,11 +754,25 @@ export function readConfig(search: string = location.search, saved: Record<strin
 		net: wispParam !== "0",
 		wisp: wisp?.length ? wisp : null,
 		routes: url.get("routes") === "0" ? null : { ...DEFAULT_ROUTES },
+		tailscaleParam,
+		// Not started at all while the URL's settings wait for the user (not even on the saved ones).
+		tailscale: tailscaleParam && !tailscaleWhy && !tailscaleAsk ? {
+			...(tsServer ? { controlURL: tsServer } : {}), ...(tsServerKey ? { controlPublicKey: tsServerKey } : {}), ...(tsHost ? { hostname: tsHost } : {}),
+		} : null,
+		tailscaleWhy,
+		tailscaleAsk,
+		tsServer,
+		tsServerKey,
+		tsHost,
 		jit: params.get("jit") !== "0",
 		display: params.get("display") !== "0",
 		sound: params.get("sound") !== "0",
+		mic: params.get("mic") !== "0" && params.get("sound") !== "0",
+		cam: params.get("cam") !== "0",
 		data: params.get("data") !== "0",
 		dataSizeGiB: dataSizeParam(params.get("datasize")),
+		datastore: store.datastore,
+		datastoreWhy: store.why,
 		root,
 		worker: workerParam || cpus > 1,
 		workerParam,

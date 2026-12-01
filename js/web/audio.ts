@@ -36,7 +36,8 @@
 //   of it from its first sound on. Then a clip that has ended plays whole
 //   (at its own pace, not steered), and a stream that still plays joins
 //   live. A stream that has played zeros for QUIET_S counts as ended: a
-//   sound server in the guest plays them while no client does. Such zeros
+//   sound server in the guest plays them while no client does (`playing`
+//   and onPlaying say whether the guest plays sound now, by the same rule). Such zeros
 //   are not held and do not disturb the clip; other live sound cuts it off
 //   if more than MAX_S of it is left. The guest sees no delay for held
 //   audio. The same list holds the chunks of the moment the context takes
@@ -160,6 +161,8 @@ export interface AudioOutOptions {
 	muted?: boolean;
 	/** `state` changed (called from a microtask; not for the first state, "idle"). */
 	onChange?: (state: AudioOutState) => void;
+	/** `playing` changed (called from a microtask). */
+	onPlaying?: (playing: boolean) => void;
 }
 
 export interface AudioOutStats {
@@ -184,6 +187,12 @@ export interface AudioOutStats {
  */
 export interface AudioOut extends SoundSink {
 	readonly state: AudioOutState;
+	/**
+	 * The guest plays sound now: its stream runs and has had more than
+	 * silence within the last QUIET_S (0.5 s; a sound server's zeros do not
+	 * count), whether muted, held until a gesture, or heard.
+	 */
+	readonly playing: boolean;
 	/** Silences the output; the guest's stream goes on. */
 	muted: boolean;
 	/**
@@ -240,8 +249,10 @@ export function createAudioOut(opts: AudioOutOptions = {}): AudioOut {
 	let mode: AudioOutStats["mode"] = null;
 	/** The guest has opened a stream to play; it has played more than silence; a stream runs now. */
 	let wanted = false, heard = false, streaming = false;
-	/** How long the guest has played zeros, in seconds. */
-	let quietS = 0;
+	/** How long the guest has played zeros, in seconds; and since the open stream's last sound (Infinity: none yet). */
+	let quietS = 0, sinceSound = Infinity;
+	/** `playing`, and what onPlaying last said. */
+	let playing = false, toldPlaying = false;
 	/** The output has run. */
 	let ran = false;
 	/** The context was asked to run; until it does, or START_MS passed, `state` stays. */
@@ -268,6 +279,16 @@ export function createAudioOut(opts: AudioOutOptions = {}): AudioOut {
 		if (running()) return heard ? "running" : "idle";
 		if (starting !== null) return state;
 		return held.length || (streaming && heard) ? "waiting" : "idle";
+	};
+	const notePlaying = (): void => {
+		const next = streaming && sinceSound < QUIET_S;
+		if (next === playing) return;
+		playing = next;
+		queueMicrotask(() => {
+			if (toldPlaying === playing) return;
+			toldPlaying = playing;
+			try { opts.onPlaying?.(playing); } catch (e) { log(`[audio] onPlaying failed: ${e}`); }
+		});
 	};
 	const onGesture = (): void => resume();
 	const arm = (on: boolean): void => {
@@ -484,6 +505,8 @@ export function createAudioOut(opts: AudioOutOptions = {}): AudioOut {
 		rate: 48000,
 		onState(s: SoundState, ev: SoundEvent): void {
 			streaming = s.playing;
+			if (ev === "open") sinceSound = Infinity;
+			notePlaying();
 			if (closed || failed) return;
 			if (ev === "prepare" || ev === "start") want();
 			if (ev === "start" && ctx && nextTime < ctx.currentTime) nextTime = 0;
@@ -499,7 +522,9 @@ export function createAudioOut(opts: AudioOutOptions = {}): AudioOut {
 			const d = pcmToFloat32(chunk.data, chunk.format) as Float32Array<ArrayBuffer>;
 			const p: Pcm = { d, ch: chunk.format.channels, rate: chunk.format.rate, silent: isSilent(d) };
 			quietS = p.silent ? quietS + secondsOf(p) : 0;
+			sinceSound = p.silent ? sinceSound + secondsOf(p) : 0;
 			heard ||= !p.silent;
+			notePlaying();
 			want();
 			let queued = 0;
 			if (ready()) {
@@ -511,6 +536,7 @@ export function createAudioOut(opts: AudioOutOptions = {}): AudioOut {
 			return queued;
 		},
 		get state() { return state; },
+		get playing() { return playing; },
 		get muted() { return muted; },
 		set muted(on: boolean) {
 			muted = on;

@@ -3,7 +3,8 @@
 // What shows over the desktop, all in the alert family of Dialog.tsx: the
 // confirm dialog (ui.ask()), the paste dialog (the key bar's Paste where the
 // Clipboard API is unavailable), the Resume card after Suspend (and the
-// Continue card while paused) in the middle of the desktop, and the toast, a
+// Continue card while paused) in the middle of the desktop, the card of a tab
+// that gave way to the one with the data disk, and the toast, a
 // small notification under the top bar. The boot's progress is the top
 // bar's boot indicator (BootIndicator.tsx).
 import { useEffect, useRef } from "react";
@@ -53,6 +54,33 @@ export function ResumeCard() {
 						: <AlertButton id="continue" kind="primary" aria-describedby="resume-card-msg" onMouseDown={(e) => e.preventDefault()}
 							onClick={() => { KW.continuePaused?.(); if (!KW.config.coarse) KW.term?.focus(); }}>Continue</AlertButton>} />
 				{!suspended && !KW.config.coarse && <p className="alert-hint mt-2.5">or press any key</p>}
+			</section>
+		</div>
+	);
+}
+
+/**
+ * A tab that gave way to the one with the data disk (boot.ts claimDisk(),
+ * Close this tab) where the browser would not close it: a card in the middle
+ * of the desktop, as the Resume card, saying the system runs in the other
+ * tab, with Try again (it boots here once that tab has closed, which the
+ * page also notices by itself where it can) and a note on the last try.
+ * Nothing boots behind it.
+ */
+export function OtherTabCard() {
+	const note = useStore((s) => s.otherTab);
+	const retry = useRef<HTMLButtonElement>(null);
+	const shown = note !== null;
+	useEffect(() => { if (shown) retry.current?.focus({ preventScroll: true }); }, [shown]);
+	if (!shown) return null;
+	return (
+		<div id="other-tab-card" className="absolute inset-0 z-(--z-resume) grid place-items-center bg-black/30 px-4">
+			<section role="region" aria-labelledby="other-tab-card-title" className="alert">
+				<AlertContent id="other-tab-card" icon="pause" title="Open in another tab"
+					msg="The system is running in another tab of this browser, which has the data disk. You can close this tab."
+					actions={<AlertButton id="other-tab-retry" ref={retry} kind="primary" aria-describedby="other-tab-card-msg" onClick={() => KW.ui!.otherTabRetry()}>Try again</AlertButton>}>
+					<p id="other-tab-card-note" role="status" className="alert-hint mt-2.5">{note}</p>
+				</AlertContent>
 			</section>
 		</div>
 	);
@@ -123,7 +151,7 @@ export function Confirm() {
 	const ui = KW.ui!;
 	return (
 		<Alert id="confirm" open={!!ask} seq={ask?.id} icon={ask?.icon} title={ask?.title ?? ""} msg={ask?.msg} detail={ask?.url}
-			ok={ask?.ok ?? "OK"} cancel={ask?.cancel} danger={ask?.danger} untrusted={ask?.untrusted} yesNo
+			ok={ask?.ok ?? "OK"} cancel={ask?.cancel} danger={ask?.danger} untrusted={ask?.untrusted} yesNo={!ask?.required} required={ask?.required}
 			onAnswer={(ok) => { if (ask) ui.answer(ok, ask.id); }} />
 	);
 }

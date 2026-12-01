@@ -557,6 +557,27 @@ describe("createAudioOut", { concurrency: 1 }, () => {
 		assert.equal(out.muted, false);
 	});
 
+	test("playing: a running stream with sound in the last 0.5 s, told from a microtask", async () => {
+		const told: boolean[] = [];
+		make({ onPlaying: (p) => told.push(p) });
+		start();
+		assert.equal(out.playing, false, "started, nothing heard yet");
+		chunk(0.1, 0);
+		assert.equal(out.playing, false, "zeros only");
+		chunk(0.01);
+		assert.equal(out.playing, true);
+		assert.deepEqual(told, [], "not from inside the call");
+		await tick();
+		assert.deepEqual(told, [true]);
+		for (let i = 0; i < 6; i++) chunk(0.1, 0);
+		assert.equal(out.playing, false, "0.6 s of zeros: a sound server's");
+		chunk(0.01);
+		ev("stop", false);
+		assert.equal(out.playing, false, "stopped");
+		await tick();
+		assert.deepEqual(told, [true, false]);
+	});
+
 	test("resume() before anything plays, from a gesture", async () => {
 		make();
 		out.resume();

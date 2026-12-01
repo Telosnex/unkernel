@@ -57,7 +57,11 @@ parts that are easy to get wrong.
   import.meta.url)`, for `fetchDistro()`) themselves. `dist/web.mjs` (not a
   chunk) computes `new URL("./virgl.mjs", import.meta.url)`, no entry
   imports `virgl.mjs` statically (only `createKernel({ gl })` imports it,
-  by that URL), and `dist/virgl.mjs` finds `virgl.wasm` next to itself.
+  by that URL), `dist/web.mjs` computes `new URL("./virgl.wasm",
+  import.meta.url)` too, which it hands to virgl.mjs (`locateFile`) so
+  that bundlers, which copy virgl.mjs as an asset without looking inside,
+  emit virgl.wasm as well, and `dist/virgl.mjs` finds `virgl.wasm` next to
+  itself (for `gl.module` without `gl.wasm`).
 - It inlines the kernel workers (Packaging, below) and the CPU workers
   (`js/node/cpu-entry.ts`, started by `js/node/cpu.ts`, and
   `js/web/web-cpu-entry.ts`, started by `js/web/cpu.ts`; CPU threads,
@@ -177,15 +181,15 @@ parts that are easy to get wrong.
   snapshot, when a task does not park (the error names it), when block,
   net, vsock or shm queues are not empty at that point, or a 9p request
   is in flight (`VsockDevice.blocker()`), and while a mount or unmount
-  runs (`MountTable.snapshotBlocker()`; in worker mode while anything is
-  mounted, Host file systems below).
+  runs (`MountTable.snapshotBlocker()`; in worker mode also while anything
+  is mounted, unless the snapshot has `commit`: Host file systems below).
   `createKernel({ restore })` checks the CPU count
   (`snapshotCpuMismatch()`: every task resumes on the CPU it ran on, so a
   snapshot needs exactly its own count; `cpus` defaults to the
   snapshot's, which also picks the bundle's SMP kernel, and a platform
   that gives fewer CPUs rejects in `Kernel.boot()`), the disks
   (`snapshotDiskMismatch()`) and the devices (`snapshotDeviceMismatch()`:
-  display, sound, vsock, shm, network and gpu each configured as when saved,
+  display, sound, soundIn, camera, vsock, shm, network and gpu each configured as when saved,
   the network with the same MAC, since the restored kernel has exactly the
   drivers it had); a mismatch rejects naming it, with no fallback. A UP
   snapshot on the SMP kernel or the reverse fails the fingerprint check.
@@ -225,7 +229,12 @@ parts that are easy to get wrong.
   `StoreIndex.gen` and `uid`); its seal takes the dirty blocks
   synchronously (no flush can be queued: nothing is in flight) and saves
   them as the next save in the chain, so later guest writes go to later
-  saves. FileDisk keeps it in `<image>.kwsnap` (`{"uid", "gen"}`, created
+  saves. OpfsDisk keeps it in its header, written and flushed before the
+  first write of each generation; its seal flushes every written extent
+  synchronously; its identity is a CowDisk store's of the same name
+  (`store kwdisk:<name> <identity> uid=<uid>`), so a disk copied between
+  them with its uid and generation (`migrateDataDisk()`) resumes the same
+  snapshot. FileDisk keeps it in `<image>.kwsnap` (`{"uid", "gen"}`, created
   by the first snapshot that includes the image, then rewritten and
   synced before the first write of each generation); the image's size and
   mtime are the stamp. A CowDisk without a store can be in a snapshot only
@@ -249,6 +258,17 @@ parts that are easy to get wrong.
   - sound: the stream state; the restore replays open, prepare and start
     to the sink. The kernel's timer goes on on the guest's clock, which
     the restore continues.
+  - soundIn: the capture stream's state, replayed to the source the same
+    way (a page's microphone is asked for again if a program was
+    recording).
+  - camera: the running stream (format, size, rate; for H.264 its bitrate
+    and key interval) and the compressed formats the kernel offers,
+    replayed to the source as a start (a page's camera is asked for again
+    if a program was streaming; an H.264 stream gets a new encoder, so the
+    guest's next chunk is a key frame); the kernel's frame timer goes on
+    on the guest's clock. A restore is refused when the source does not
+    make a compressed format the snapshot's kernel offers
+    (`CameraHost.restoreMismatch()`, in `Kernel.boot()`).
   - shm: the exports and their page runs (the kernel keeps the pages
     held), so `openId()` works again; exports the old host opened stay
     held in the kernel until closed by id.
@@ -265,6 +285,9 @@ parts that are easy to get wrong.
     clients end, and listeners stay; detachable terminal sessions are kept
     by kwtty for `attach()` (Programs on a pty, below). The CLI's `--forward` listeners and
     the SDK's `vsock.listen()` are the new host's own.
+  - serial: the port count and which ports the guest had open, which the
+    restore hangs up (no port state; not checked against the restoring
+    machine; Serial ports, below).
   - network: the MAC kwnet got; the restore calls `NetDevice.attach()`
     again. The stack keeps no state across it: a guest TCP segment of an
     old flow gets an RST (`NetStack`, no such connection), so a flow ends
@@ -273,11 +296,12 @@ parts that are easy to get wrong.
   `test/api.test.ts` restores glimmer mid-test (picture, open devices,
   stream, a key) and a machine with network and vsock (old sessions end;
   wget, exec() and fetch() work after).
-- Host file systems in snapshots (inline only; mounts.ts, 9p.ts): the 9p
-  server runs on the kernel's thread, so `VsockDevice.saveState()` saves
-  the mounts at the snapshot point (`VsockSnapshot.mounts`:
-  `MountTable.save()`). Every guest task is parked and a 9p request holds
-  its task (killable wait) until answered, so the sessions are quiet
+- Host file systems in snapshots (mounts.ts, 9p.ts; in worker mode with
+  `commit`, below): inline the 9p server runs on the kernel's thread, so
+  `VsockDevice.saveState()` saves the mounts at the snapshot point
+  (`VsockSnapshot.mounts`: `MountTable.save()`). Every guest task is
+  parked and a 9p request holds its task (killable wait) until answered,
+  so the sessions are quiet
   there; one that is not (`MountTable.snapshotBusy()`, through
   `VsockDevice.hostBusy`) makes the snapshot point busy. Per mount: its
   path, read-only flag, export name, the vsock connection's ports and
@@ -286,14 +310,17 @@ parts that are easy to get wrong.
   listing being read). The files are not copied: `createKernel({
   restore, mounts })` must give a file system for each saved path,
   read-only as saved (`snapshotMountMismatch()`, checked before boot;
-  worker mode and `vsock.raw` refuse such a snapshot). Before the kernel
+  `vsock.raw` refuses such a snapshot). Before the kernel
   runs, `MountTable.restore()` serves each under the saved name on the
   connection `VsockHost.adopt()` takes over, opens the open files again
-  by path (`Session.restore()`) and sets `VsockDevice.keep`; other given
+  by path (`Session.restore()`) and sets `VsockDevice.keep` (in worker
+  mode on the owner, before it posts "boot": `WorkerBootSpec.vsockKeep`
+  reaches the worker's device through its `vsock.raw.keep`); other given
   mounts are mounted once the kernel runs. A file gone, another file now
   (another qid.path), unlinked or replaced by the guest while open
-  (`Fid.orphan`), or not opening within the request timeout leaves its fid
-  stale: its reads, writes, getattr, setattr and fsync answer ESTALE
+  (`Fid.orphan`; also when a hard link still names it, since the restore
+  opens by the fid's path), or not opening within the request timeout
+  leaves its fid stale: its reads, writes, getattr, setattr and fsync answer ESTALE
   ("Stale file handle" in the guest). A MemoryFs passed again keeps the
   guest's changes; a new one has its own content, which the guest sees
   within 1 s, as any host change. `test/9p.test.ts` saves and restores a
@@ -302,7 +329,7 @@ parts that are easy to get wrong.
   mount, and a MemoryFs mount, across a restore.
 - Any host that instantiates the kernel itself must provide the three
   `unkernel.kw_host_jit_*` imports (caps returning 0 is enough), and the
-  display, input, sound, vsock, shm and virtio imports (kernel/devices.md;
+  display, input, sound, camera, vsock, shm, virtio and serial imports (kernel/devices.md;
   `_init` returning -1 is enough, `wasm_driver_virtio_init` 0, as `test/wasi-node.ts` does, which also answers
   `wasm_driver_vsock_keep` with 0). `Kernel.imports()`
   fills a missing import with a stub that throws when called, so an old
@@ -315,6 +342,162 @@ parts that are easy to get wrong.
   `onChunk` returns the frames the sink has queued, which the guest sees
   as delay. The CLI's `--display`, `--sound`, `--sound-wav` and the
   `--input` tokens are the test hooks (`--help`).
+- Capture (`soundIn`, a `SoundSource`, sound.ts; it implies the card):
+  mono samples in [-1, 1] (a stereo stream gets each on both channels,
+  U8 or S16_LE as the stream asks), pulled with `read(out, rate)` from inside the
+  kernel's read import, or written by the source into the capture ring
+  it gets with `onRing()` (`sound-in-ring.ts`, described at its top: mono
+  Float32, one producer; the kernel's side sets its rate while a stream
+  runs and paces what it delivers: it waits for `CAPTURE_TARGET_S` after
+  a start and after running dry, and drops the oldest above
+  `CAPTURE_MAX_S`). What the source does not have, the kernel fills with
+  silence. Inline, a source with `onRing` gets a ring where shared memory
+  works (Node, a cross-origin isolated page) and the import reads it
+  there. The CLI's `--sound-in-wav FILE` and `--sound-in` (a 440 Hz
+  tone) are the test hooks; `test/api.test.ts` records a known signal
+  with kwrec (`guest/src/test/kwrec.c`, ALSA's ioctls) and `/dev/dsp`:
+  sample for sample from a `read()` source inline; in worker mode (shared
+  and messages) and from a producer on its own clock (`onRing`) as
+  stretches of the signal in order (under the test's load the owner's
+  thread, which pulls a `read()` source, runs late, which gives silence or
+  skips; the `onRing` producer runs on a thread of its own, as a worklet
+  does); and across a snapshot. A capture still open when the kernel ends
+  closes at the source (`SoundHost.closeCapture()`, and the owner's
+  `SoundInBridge` in worker mode), as the camera stops, so a page's
+  microphone goes off at a Suspend or Reboot.
+- `createAudioIn()` (`js/web/audio-in.ts`, described at its top; exported by
+  `js/web.ts`, used by the page) is the microphone source: getUserMedia
+  (`js/web/user-media.ts`, shared with other devices that read the user's
+  media) at the guest's first capture start only, an AudioContext at the
+  stream's rate and a capture worklet (`CAPTURE_WORKLET`, a string) that
+  writes the ring, or posts chunks without shared memory; the tracks stop
+  when the guest closes the device or the kernel ends. `test/audio-in.test.ts` (in `pnpm
+  test:audio`) runs the worklet and the source on stand-ins;
+  `node test/mic-check.mjs` records Chromium's fake microphone on the page.
+- Camera (`camera`, a `CameraSource`, camera.ts; kernel/devices.md,
+  kwcam): `onStream(format | null, chunks?)` at the guest's STREAMON and STREAMOFF
+  (or close, or the kernel's end), and `read(out, format)`, pulled from
+  inside the kernel's frame import at the stream's rate, which writes the
+  current frame in the stream's format and size (`camera-pixels.ts`: I420,
+  NV12 and YUYV, BT.601 limited range, the conversions from RGBA and 4:2:0, the
+  test pattern) or returns false, and the kernel delivers a black frame.
+  `true` gives black frames. Inline `out` is the guest's buffer in kernel
+  memory. With the va option too, `CameraFrameStore` (camera.ts, on the
+  source's thread, with the VA host) gives each frame an id (16 random
+  bytes) that the frame import writes into the kernel's record of the
+  buffer, and, once a VA-API driver has named a frame in the stream, keeps
+  the NV12 frames given to the guest (its own copies, the 16 newest) and
+  the newest one's VideoFrame from `lastFrame()` (optional on a source:
+  the VideoFrame whose planes the last `read()` wrote exactly), so the
+  encoder takes a camera buffer's frame without its pixels (va.md, Camera
+  to encoder); a stream's start or stop forgets them. No va option, YUYV or
+  I420, or a camera that is `true`: no ids, nothing kept. The CLI's `--camera` (`patternSource()`: scrolling bars and the
+  frame number; `--camera=h264` also H.264, below) is the test hook; `test/api.test.ts` streams it with kwcap
+  (`guest/src/test/kwcap.c`, V4L2 MMAP and read()) in YUYV, NV12 and I420,
+  inline and in worker mode (shared and messages): every frame is one the
+  source made, bit for bit (inline in order, one each; in a worker the
+  owner's clock may give one twice or skip one), at no more than the
+  stream's rate; black frames without a source; and a restore while
+  streaming. `test/camera.test.ts` (`pnpm test:camera`) checks the
+  conversions, the mailbox, the imports and `createCamera()` on
+  stand-ins; `test/va-camera.test.ts` (in `pnpm test:va`) the store, the
+  ids through the import and the mailbox, and the encoder's input.
+- Compressed camera streams (H.264; camera.ts and camera-chunks.ts,
+  described at their tops): a source that encodes says so in
+  `compressed` (read at the kernel's camera init, after `prepare()`,
+  which `createKernel()` awaits for at most 3 s before the boot, inline
+  and on the owner in worker mode, so a page can probe its encoder), and
+  only then does kwcam offer the format (the init's bits). At a
+  compressed start `onStream()` gets a `CameraChunkSink`: the source
+  pushes Annex B access units as its encoder gives them (`push(data, key,
+  at?)`, `at` the capture time on `CHUNK_CLOCK`), a key frame with SPS and
+  PPS first, no B-frames; `keyFrame()` asks it for a key frame (the
+  guest's FORCE_KEY_FRAME, or chunks dropped), `onControls(format)` gives
+  the guest's new bitrate or key interval. Every chunk reaches the guest
+  once, in order: a CameraChunkQueue on the kernel's thread (inline), in
+  worker mode the chunk ring (a SharedArrayBuffer of 4 MiB, records that
+  never wrap, the stream's generation in each; made only for a source
+  with `compressed`) or "camera-chunk" messages into a queue on the
+  worker; "camera-key" and "camera-controls" go back as messages. The
+  drop rules (ChunkGate): a stream starts at a key frame; more than 32
+  chunks or 4 MiB waiting (a guest that does not take them), or a chunk
+  larger than the guest's buffers, drops it and everything after it up
+  to the next key frame, which is asked for (again when a key frame is
+  dropped, at most every 200 ms); the newest are dropped, what waits is
+  delivered. The frame import writes the chunk, its flags and age into
+  the kernel's `struct kwcam_chunk`, or answers 0; stats: `camera.chunks`
+  (pushed, key frames, delivered, dropped, too large). The CLI's
+  `--camera=h264` is `patternSource({ h264: true })`: camera-h264.ts
+  H264Pattern, a valid Constrained Baseline stream made without an
+  encoder (grey, the frame number and a moving block in I_PCM macroblocks,
+  the rest skipped; any size), frames by the clock (a late timer gives the
+  ones it missed, each with its capture time), a key frame every key
+  interval and when asked. `test/api.test.ts` streams it with `kwcap
+  h264` inline and in worker mode (shared and messages): every chunk the
+  source's, bit for bit, with its size and key flag, in order, once;
+  key frames where the GOP control and a forced key frame put them;
+  read(); a stall of the guest that drops chunks only up to a key frame;
+  and a restore mid-stream that goes on at the new source's key frame
+  (a source without H.264 refused). `test/camera-h264.test.ts` (in `pnpm
+  test:camera`) checks the stream, the Annex B helpers, the queue and the
+  ring, CameraHost's compressed import, the encoder driver and
+  `createCamera()`'s H.264 on WebCodecs stand-ins.
+- `createCamera()` (`js/web/camera.ts`, described at its top; exported by
+  `js/web.ts`, used by the page) is the browser's camera: getUserMedia
+  (`user-media.ts`) at the guest's STREAMON only, with the stream's size
+  and rate as ideal constraints; frames from MediaStreamTrackProcessor
+  where there is one (Chromium), else a `<video>` element with
+  requestVideoFrameCallback (or a timer) and `new VideoFrame(video)` where
+  WebCodecs exists. A 4:2:0 frame of the stream's size is copied out with
+  `VideoFrame.copyTo()`: straight into the guest's layout where it is the
+  stream's format (an I420 frame into I420, NV12 into NV12: no repack),
+  else repacked (NV12's chroma split for I420, I420's interleaved for NV12,
+  either to YUYV); anything else is drawn into a canvas
+  of the stream's size (cropped from the centre to its aspect) and
+  converted from RGBA. The planes are copied as they are, whatever the
+  frame's colour space (a BT.709 camera's pixels reach the guest, which
+  kwcam tells BT.601). At most one frame per interval is converted;
+  `read()` copies the newest. The tracks stop at STREAMOFF. A refusal or
+  no camera gives black frames (asked again at the next start). H.264
+  (`camera-encoder.ts`, described at its top; `h264: false` turns it off):
+  created, the camera probes `VideoEncoder.isConfigSupported` at kwcam's
+  three sizes (Constrained Baseline, Main, High; prefer-hardware, then
+  no-preference) and offers H.264 (`compressed`) only where every size
+  has a configuration; an H.264 stream gets a `CameraEncoder` that the
+  track's VideoFrames go to from either path, unconverted (wrapped with
+  the stream's timestamps; one of another size drawn into the stream's,
+  cropped from the centre), `latencyMode: "realtime"`, `avc: { format:
+  "annexb" }`, the codec string at the level the size, rate and bitrate
+  need; black frames through the same encoder at the stream's rate until
+  the camera runs (asking, refused, none, the track ended or stalled for
+  a second), the first camera frame then at once and a key frame; while it
+  runs, a frame the camera is late with (none three quarters of an
+  interval past its time: warming up, slower than the stream, a busy
+  page) is its last frame again (`repeated`), so chunks come at the
+  stream's rate from STREAMON on (the timer ticks four times an interval;
+  a repeat waits 1.75 intervals after the frame before it at most). Black
+  frames are tagged with the camera's colour space as last seen (any
+  stream of this camera, or the `colorSpace` option; `onColorSpace` hears
+  a new one, which the page keeps, web.md), BT.709 limited before any
+  (`DEFAULT_COLOUR`), Y 0 for full range: Chromium's encoder writes each
+  frame's colour space into the SPS's VUI and starts a new SPS (a key
+  frame, asked for or not) where it changes (OpenH264 in Chromium 151,
+  2026-11-29), which made a stream's SPS change when the camera started
+  (smpte170m black, BT.709 on a Mac's camera: ffmpeg's `-c:v copy` took
+  whichever came first, mpv reconfigured its VO mid-stream); a camera of
+  another colour space than the one known changes it once, at its first
+  frame; a key
+  frame every key interval and when asked; a key frame without SPS and
+  PPS gets the last ones; an encoder error or reclamation makes a new one
+  (a failed configuration the next rung; after three failures in a row a
+  second's pause), what it held lost and the stream going on at a key
+  frame. Each chunk's capture time is its frame's timestamp.
+  `currentFrame()` is the newest VideoFrame (the camera's: clone it to
+  keep it). `lastFrame()` is the VideoFrame the last `read()`'s pixels
+  were copied from plane for plane (a 4:2:0 frame of the stream's size),
+  for the VA-API encoder's camera path (va.md); the camera keeps a clone of
+  each converted frame for it only once it was asked for. `node test/camera-check.mjs` streams Chromium's
+  fake camera on the page.
 - `createAudioOut()` (`js/web/audio.ts`, described at its top; exported by
   `js/web.ts`, used by the page) is the Web Audio sink. It creates no
   AudioContext before the page may start sound, and holds what plays until
@@ -331,7 +514,7 @@ parts that are easy to get wrong.
 ## Worker mode (`createKernel({ worker: true })`)
 
 - Works on Node and in browsers, with disks, network, display, evdev,
-  sound, vsock and shm. Owner side `js/core/worker-host.ts`
+  sound, the camera, vsock, shm, serial ports and USB. Owner side `js/core/worker-host.ts`
   (`WorkerKernel`), worker side `js/core/worker-serve.ts` (`serveKernel()`,
   which calls `createKernelOn()`, so defaults, progress and errors match
   inline mode), messages `js/core/worker-protocol.ts`; all universal, no
@@ -403,12 +586,22 @@ parts that are easy to get wrong.
   IndexedDB transactions; `stop()` waits for that (12 s at most). A worker
   crash is a 255 "fatal" exit. `detachDisk(i)` stops disk `i`'s saves,
   waits for the one in flight and closes its store, so the owner may then
-  write the store; `exportDisk(i)` returns `CowDisk.exportParts()`.
+  write the store (an OpfsDisk: its requests in flight finish, its files are
+  flushed and closed, later requests fail); `exportDisk(i)` returns
+  `exportParts()` (CowDisk or OpfsDisk).
 - Snapshots in worker mode: `WorkerKernel.snapshot()` checks the mounts
   here (the 9p servers run on the owner, which the worker's snapshot
-  point cannot save, so it refuses while anything is mounted) and posts
-  `snapshot`; the worker
-  runs `KernelInstance.snapshot()` and answers `snapshot-result` with the
+  point cannot save, so it refuses while anything is mounted unless the
+  snapshot has `commit`) and posts `snapshot`. With `commit` the owner
+  saves the mounts in `#commitHeld()`, while the kernel waits at its
+  consistent point: the guest's side is quiet there, and the owner's is
+  unless a request is unanswered (`MountTable.snapshotBusy()`) or packets
+  it sent have not reached the kernel yet (the worker counts those it
+  delivered, `snapshot-held`'s `vsockIn`, against the owner's count);
+  either fails the commit, and the kernel goes on (a SnapshotCommitError,
+  as a busy snapshot point inline). `test/api.test.ts` saves a held open
+  file and resumes it in a worker. The worker runs
+  `KernelInstance.snapshot()` and answers `snapshot-result` with the
   memory transferred (no second copy; shared from 2 GiB). Every `snapshot` is answered before
   `exit`: the exit waits for the snapshots in progress (at most 60 s of
   awake time, `awakeTimeout()`), answers any still open as failed, then
@@ -488,8 +681,27 @@ parts that are easy to get wrong.
   the ring as well as a "sound-state" message, with one number: the owner
   delivers `onState` where the record sits among the chunks, so a sink
   sees states and PCM in the kernel's order. A full ring drops the newest
-  PCM and the owner logs it. The guest's vsock packets and the
-  other shm calls stay messages.
+  PCM and the owner logs it. Capture goes the other way through the
+  capture ring (`sound-in-ring.ts`), read by the worker's kernel in its
+  import and written by the owner's source (`onRing`: from a worklet) or
+  by `SoundInBridge` (worker-devices.ts), which pulls a source's `read()`
+  every 10 ms while the guest records, 100 ms ahead; `shared: false`
+  posts "sound-in-pcm" messages paced by the owner's clock instead.
+  Camera frames go through the frame mailbox (camera.ts CameraFrames: a
+  triple buffer of three 1280x720 YUYV slots, 5.3 MiB, made only for a
+  source with `read()`): `CameraBridge` (worker-devices.ts) pulls the
+  source at the stream's rate on the owner and publishes each frame; the
+  worker's frame import copies the newest one of the running stream
+  ("camera-state" numbers the starts) into the guest's buffer; `shared:
+  false` posts "camera-frame" messages (transferred) instead, of which the
+  worker keeps the newest. Each slot (header words 16 to 27) and message
+  carries the frame's id from the owner's CameraFrameStore, which the
+  worker's import writes for the kernel. A compressed stream's chunks go
+  through the chunk ring instead (camera-chunks.ts, made only for a
+  source with `compressed`; written by `CameraBridge`'s sink with the drop
+  rules, read in order by the worker's frame import), with `shared: false`
+  as "camera-chunk" messages into the worker's queue. The guest's vsock
+  packets and the other shm calls stay messages.
   With more than one CPU, console output comes through a SharedArrayBuffer
   of its own, the console ring (CPU threads, below), sent in the boot spec
   as `console`.
@@ -531,14 +743,15 @@ parts that are easy to get wrong.
   `:cpu*/`, `:webcpu*/`, `:wasi*/`, `:webwasi*/`).
   Vite's `?worker&inline` is not usable: plain Node cannot load it.
 - A worker's WebSocket sends the page's origin, so the Wisp allow list
-  works as inline; Node workers send `NODE_WISP_HEADERS`.
+  works as inline; Node sends no Origin unless the spec has `headers`.
 
 ## CPU threads (SMP kernels, `js/core/cpu.ts`)
 
 - An SMP kernel (kernel/smp.md) imports `wasm_init_flag`,
   `wasm_cpu_count` and `wasm_cpu_start`. `CreateKernelOptions.cpus` (CLI
-  `--cpus N`, which implies `--worker`; `WorkerBootSpec.cpus`) sets how many
-  CPUs `Kernel` offers. A UP kernel ignores it with a log line, so does a
+  `--cpus N`, which implies `--worker` and warns above
+  `os.availableParallelism()`; `WorkerBootSpec.cpus`) sets how many CPUs
+  `Kernel` offers. A UP kernel ignores it with a log line, so does a
   platform without `Platform.spawnCpu` or one whose `Platform.whyNoCpus()`
   gives a reason for the kernel's thread (browsers: below);
   `stats().cpus` says how many it got. The memory is shared (the
@@ -678,8 +891,8 @@ parts that are easy to get wrong.
   `unkernel.kernel.smp.kwpatch` last, a patch from its UP kernel to the
   SMP one (`kernel/tools/kwdiff.mjs --remap`: the base's function, global
   and type indices and data addresses renumbered to the target's by
-  `js/core/kremap.ts`, then a bsdiff-style byte diff; 1.37 MB raw, 0.76
-  MB gzip, 0.67 MB brotli, 2026-11-17). With more than one CPU asked
+  `js/core/kremap.ts`, then a bsdiff-style byte diff that takes a far match only when it is
+  clearly longer; 2.14 MB raw, 0.93 MB gzip, 2026-11-30). With more than one CPU asked
   (`cpus`, CLI `--cpus N`), `loadKernelModule({ smp: true })` (and the
   CLI) reads the bundle's bytes (no streaming compile), applies the patch
   (`js/core/kpatch.ts` `smpKernelFromBundle()`: base length and SHA-256,
@@ -962,7 +1175,8 @@ parts that are easy to get wrong.
 
 - `createKernel({ gl })` (gl.md has the whole path): `prepareGl()`, before
   the boot, makes the renderer's `GlLoader` (the platform's `virgl.mjs`,
-  web entry: `Platform.glModule`, `bundledGlUrl`; or `gl.module`) and, with
+  web entry: `Platform.glModule`, `bundledGlUrl` with `bundledGlWasmUrl`;
+  or `gl.module`, with `gl.wasm`) and, with
   `gpu`, virtio-gpu's `GpuRenderer`; after the boot `startGl()` makes a
   `GlHost` (`vm.gl`) on the thread that owns the VM, in both modes, since
   vsock is served there. It listens on vsock port 1019 (`GL_PORT`) and
@@ -1234,15 +1448,22 @@ parts that are easy to get wrong.
   fid's I/O until it is clunked, so it must keep working after the path is
   renamed or removed (MemoryFs holds the node, nodeFs the FileHandle).
   Optional `create` (returns the file open), `mkdir`, `symlink`,
-  `readlink`, `remove`, `rename`, `setattr` (by path: chmod, utimes,
-  truncate by name), `statfs`, `close`. An FsError or an error with a Node
-  errno `code` answers that errno, anything else EIO plus one log line.
-  Missing methods: EROFS for changes, EOPNOTSUPP for `symlink`, mknod and
-  xattrs (kw9p mounts with `noxattr`); Tlink is always EPERM (no hard
-  links); a file without `write` is not opened for writing (EACCES);
-  Tfsync without `fsync` (a directory) succeeds. Tlcreate without O_EXCL
-  of a name that exists (the host made it after the guest's lookup) opens
-  it, honouring O_TRUNC. Writes, truncation, fsync and clunk through one
+  `readlink`, `remove`, `rename`, `link` (a hard link: a second name for a
+  regular file), `setattr` (by path: chmod, utimes, truncate by name),
+  `statfs`, `close`. An FsError or an error with a Node errno `code`
+  answers that errno, anything else EIO plus one log line. Missing
+  methods: EROFS for changes, EOPNOTSUPP for `symlink`, mknod and xattrs
+  (kw9p mounts with `noxattr`); EPERM for `link`, and for a hard link to
+  a fid walked as anything but a regular file (MemoryFs has no `link`).
+  nodeFs's `link` checks the source again itself (Darwin's link(2)
+  follows a symlink), and that every directory on both paths is one
+  (ESTALE if not), and runs alone against renames, removes and symlinks in the
+  same host directory, so the guest cannot swap a symlink in meanwhile;
+  a wait for that lock, or a link holding it, past 10 s answers EAGAIN.
+  A file without `write` is not opened for writing (EACCES); Tfsync
+  without `fsync` (a directory) succeeds. Tlcreate without O_EXCL of a
+  name that exists (the host made it after the guest's lookup) opens it,
+  honouring O_TRUNC. Writes, truncation, fsync and clunk through one
   fid run in order; everything else concurrently. A rename moves the fids
   below it. Names are made only below directory fids,
   and walks never pass a non-directory, so no path goes through a symlink.
@@ -1381,6 +1602,233 @@ parts that are easy to get wrong.
   each read path: SMP in place, the ring, messages on UP and SMP, with a
   release while views are held and a snapshot and restore) with
   `guest/src/kwshm.c`. Skipped when the kernel has no kwshm.
+
+## Serial ports (`js/core/serial.ts`, `js/web/serial.ts`)
+
+- The host side of kwserial (`/dev/ttyACM0` to `ttyACM3`, serial_core;
+  kernel/devices.md), described at the top of serial.ts. `serial: true`
+  (4 ports), a count (1 to 4) or `{ ports, attach }`; without it
+  `wasm_driver_serial_init` answers -ENODEV. `SerialDevice`
+  (`Kernel.serial`) is the kernel's end: the imports (none suspends), IRQ
+  12 for every port, and per port what they answer at once (attached, RX
+  bytes, TX bytes in flight, input levels, event bits). `SerialHost` is the
+  ports' end and the API (`vm.serial`, `Serial`: attach(), detach(),
+  state(), onChange(), onWanted(): a guest open of a port with no
+  backend, at most one a second for a port), each port a queue of ops (open, config, signals,
+  write, close) run one at a time against a `SerialBackend`. The two talk
+  in ordered `SerialDown` / `SerialUp` messages; `gen` numbers the guest's
+  sessions, and the kernel's end drops what belongs to an older one.
+- The physical open waits 30 ms after the guest's latest config (250 ms
+  after its open at most), so a tty open's open, config and DTR|RTS, and a
+  program's tcsetattr right after its open, are one physical open. Web
+  Serial cannot change an open port: a config different from the open
+  port's is a close and an open in the queue, after the writes before it
+  and before those after it, and the guest's last signal state is set again
+  after it. A config op carries its own settings and a sequence number:
+  those the open took already do nothing. Signal changes are never merged.
+- TX: 4096 bytes in flight per port (`SERIAL_TX_WINDOW`, kwserial's FIFO
+  size: tcdrain without CRTSCTS waits at most twice that many characters'
+  time), counted until the backend's write() resolved; "TX room" once half
+  is free after a short write, "TX empty" (a level) at none. Consecutive
+  writes go out as one chunk. RX: the reader stops while 64 KiB wait for
+  the kernel's read, so a fast sender is held by the OS (and RTS/CTS)
+  instead of dropped here. The input signals are polled every 75 ms (Web
+  Serial has no change event) while the guest has the port open.
+- Hangup: a lost device (the backend's `listen()`, or NetworkError from a
+  read or write: the backend is detached), detach() while open, or a failed
+  open or reopen. The session's writes are then taken and dropped until the
+  kernel closes it. Other read errors are events and the reader goes on
+  (BreakError, FramingError, ParityError, BufferOverrunError,
+  BufferOverflowError).
+- Worker mode: SerialDevice is in the worker, SerialHost on the owner
+  (`WorkerKernel.serial`), where `navigator.serial.requestPort()` is and
+  the backends are (a SerialPort cannot be posted, and opening the granted
+  port in the worker through its own `getPorts()` could not tell two
+  identical boards apart). The kernel's requests cross as "serial" batches
+  (one per microtask, or at once past 64 or 64 KiB of writes; written
+  bytes transferred), the answers as "serial" messages, which the worker
+  takes when the kernel suspends. The windows bound what is in flight.
+- Snapshots: `DeviceSnapshots.serial` is the port count and the ports the
+  guest had open; a restore raises a hangup for those (the kernel hangs
+  them up itself too) and opens nothing. It is not one of the checked
+  device kinds: restored without the option, the kernel's opens get
+  ENODEV.
+- Backends: `WebSerialBackend` (`webSerialBackend(port)`, js/web/serial.ts:
+  opens 7 or 8 data bits only, 5 and 6 as 8; close() cancels the reader and
+  flushes or, with a write stuck, aborts the writer before port.close()),
+  and `FakeSerialBackend`, a loopback with scriptable input signals, error
+  injection, unplugging, held writes and a timed record of every open,
+  close, setSignals and write. The CLI's `--serial` attaches one to
+  ttyACM0. Node has no real serial port.
+- Test: `pnpm test:serial-host` (`test/serial-host.test.ts`, no kernel: the
+  imports on a memory of their own against the fake, inline and across a
+  MessageChannel; in `pnpm test`), and `pnpm test:serial`, which adds the
+  kernel end to end (`test/serial.test.ts` with `test/serial/ttyacm.c`).
+
+## Bluetooth (`js/core/bluetooth*.ts`, `js/web/bluetooth.ts`)
+
+- The host side of kwbt (hci0, an HCI transport; kernel/devices.md),
+  described at the top of each file. `bluetooth: true` or `{ attach }`;
+  without it `wasm_driver_bt_init` answers -ENODEV. The seam is raw HCI:
+  a `BluetoothController` takes the guest's H4 packets (`send`), gives its
+  own to a sink (`attach(sink)`: `packet()`, `lost()`), follows hdev open
+  and close (`open`, `close`) and ends at `detach()`. `BluetoothDevice`
+  (`Kernel.bluetooth`) is the kernel's end: the imports (none suspends),
+  IRQ 14, the attached controller's id (a new one per attach, 1..65535;
+  calls for another get -ENODEV), the packets received, the sends in flight
+  (`BT_TX_WINDOW`, 64; then -EAGAIN and the room event at half) and the
+  event bits. `BluetoothHost` is the controller's end and the API
+  (`vm.bluetooth`, `Bluetooth`: attach() (detaching the one there first),
+  detach(), state, onChange()); it hands the kernel's end at most
+  `BT_RX_WINDOW` (256) packets before it holds the rest. The two talk in
+  ordered `BtDown` / `BtUp` messages; `gen` numbers the host's attaches,
+  and either end drops what belongs to an older one.
+- `VirtualLeController` (bluetooth-le.ts): an emulated LE-only controller
+  over a `GattCentral` (bluetooth-gatt.ts: known devices and their
+  advertisements, connect, discover, read, write, subscribe, notifications,
+  disconnects; attributes named by their place in the discovered tree).
+  Bluetooth 4.2, LE supported and BR/EDR not, no LE features, the central
+  role only, legacy scanning and connecting, an accept list of 16; the
+  supported-commands bitmap lists exactly what it answers, and anything else
+  (advertising included) gets Unknown HCI Command, logged once. While the
+  guest scans, each known device is an ADV_IND report (and SCAN_RSP when
+  active) at a static random address derived from its id
+  (`deviceAddress()`), the first 100 ms after the enable (Linux drops
+  reports before its discovery state leaves "starting"), then every second,
+  or with duplicate filtering again when its data changes and after 3 s. A
+  connection is the central's connect(), then LE Connection Complete; the
+  remote's database is discovered in the background and ATT requests wait
+  for it. It terminates L2CAP itself: ATT as a GATT server over a handle
+  table of a synthesized GAP (the device's name) and GATT (Service Changed)
+  service and the remote's services (their own GAP and GATT left out), with
+  a CCCD wherever a value can notify or indicate (writes are subscribe();
+  indications wait for the confirmation), MTU 517, Read Blob from the
+  cached value, Prepare and Execute Write; LE signalling refuses
+  credit-based channels; SMP answers Pairing Failed, Pairing Not
+  Supported. Remote operations run one at a time per link. `GattError`
+  kinds become ATT errors. Number of Completed Packets counts every ACL
+  packet from the host, one event per microtask.
+- `H4StreamController` (bluetooth.ts): a real controller's H4 over a
+  duplex byte stream (`open()` gives `{ readable, writable }`, as a Web
+  Serial port has), passed through as it is, bus "uart" unless told; no
+  vendor setup. Tested only over an in-memory stream against
+  VirtualLeController. A WebUSB or raw-socket controller is another
+  `BluetoothController` of the same shape; the kernel side needs nothing
+  new (SCO and ISO packets already pass).
+- Worker mode: BluetoothDevice is in the worker, BluetoothHost and the
+  controller on the owner (`WorkerKernel.bluetooth`), where
+  `navigator.bluetooth` and its objects are. The kernel's packets cross as
+  "bt" batches (one per microtask, or at once past 64; data transferred),
+  the controller's as "bt" messages, which the worker takes when the kernel
+  suspends.
+- Snapshots: `DeviceSnapshots.bluetooth` is the last id handed out, so the
+  restoring machine's controller is a new id; the kernel drops its stale
+  hci0 itself (kernel/devices.md). Not one of the checked device kinds:
+  restored without the option, the guest has no adapter.
+- Centrals: `WebBluetoothCentral` (js/web/bluetooth.ts, described at its
+  top: requestDevice() from a click with acceptAllDevices and the standard
+  services minus Chrome's blocklist plus custom ones, getDevices() and
+  watchAdvertisements() where the browser has them, errors as GattError
+  kinds) and `FakeGattCentral` (peripherals with a GATT database, errors,
+  delays, notifications, remote disconnects and a record of every call;
+  `fakeDemoPeripheral()` is the CLI's `--bluetooth` device: battery, a
+  heart rate that ticks while subscribed, a loopback characteristic).
+  Node has no real Bluetooth.
+- Test: `pnpm test:bluetooth-host` (`test/bluetooth-host.test.ts`, no
+  kernel: the imports on a memory of their own, HCI, L2CAP, ATT and SMP
+  bytes against the fake, inline, across a MessageChannel and through
+  H4StreamController; in `pnpm test`), and `pnpm test:bluetooth`, which adds
+  the kernel end to end (`test/bluetooth.test.ts` with
+  `test/bluetooth/kwbt.c`).
+## USB (`js/core/usb.ts`, `usb-fake.ts`, `js/web/usb.ts`)
+
+- The host side of kwusb (a host controller with USB 2.0 and USB 3 root
+  hubs; kernel/devices.md), described at the top of usb.ts. `usb: true`
+  (4 ports), a count (1 to 8) or `{ ports, attach, hiddenClasses }`;
+  without it `wasm_driver_usb_init` answers -ENODEV. `UsbDevice`
+  (`Kernel.usb`) is the kernel's end: the imports (none suspends), IRQ 13,
+  the port status words, and the URBs between submit and reap (their
+  segment addresses). It copies OUT data at submit and writes IN data,
+  isochronous results and the records at reap, never at another time,
+  and a cancel drops a completion not yet reaped. `UsbHost` is the
+  devices' end and the API (`vm.usb`, `Usb`: attach() (a promise: the
+  device is opened and its descriptors read first), detach(), state(),
+  onChange()), always on the kernel's thread; the two call each other
+  directly.
+- Translation (usb.ts header): SET_ADDRESS, GET_DESCRIPTOR of the device
+  and configuration descriptors, GET_CONFIGURATION, GET_INTERFACE,
+  SET_SEL and SET_ISOCH_DELAY are answered on the host;
+  SET_CONFIGURATION is `selectConfiguration()` and claims of the shown
+  interfaces, SET_INTERFACE `selectAlternateInterface()`,
+  CLEAR_FEATURE(ENDPOINT_HALT) `clearHalt()`; the rest passes through
+  `controlTransferIn/Out`. A port reset is answered at once until the
+  guest configured the device (usbcore resets twice while enumerating, and
+  the browser has enumerated it), later it is `reset()`. Control requests
+  and those operations run one at a time per device; each endpoint's
+  transfers run concurrently and complete in order.
+- Protected classes (WebUSB's: audio, HID, mass storage, hub, smart card,
+  video, audio/video, wireless controller; `USB_PROTECTED_CLASSES`) are
+  hidden: `filterConfig()` drops their interface descriptors (every
+  alternate setting) with what follows each up to the next interface or
+  association descriptor, and association descriptors starting at one;
+  interface numbers stay, bNumInterfaces counts what is left; requests
+  to them stall. Hiding rather than failing their transfers: no guest
+  driver binds to what no transfer could reach, and claim failures of a
+  WebUSB device stay rare (an interface the OS holds).
+- IN endpoints: URBs wait in order, results go to them in order, and a
+  result no URB waits for is parked. A cancelled URB's transferIn stays
+  pending (WebUSB cannot stop it) and counts as a spare read, so the next
+  URB issues no new one; what it brings goes to that URB, and a result
+  bigger than the URB that takes it is split, the rest parked
+  (`test/usb-host.test.ts`). An epoch per endpoint drops what pending
+  reads bring after selectConfiguration, selectAlternateInterface or
+  reset (they abort them); clearHalt drops parked stalls only.
+- Speed: `deriveSpeed()` (bcdUSB, bMaxPacketSize0, endpoint sizes and
+  intervals; the heuristics are at the function); attach's `speed`
+  overrides it. Status: stall -EPIPE, babble -EOVERFLOW, a rejection
+  -EPROTO (logged, 20 per device), a device gone -ESHUTDOWN for
+  everything in flight, a missing isochronous method -ENOSYS.
+- Worker mode: UsbDevice and UsbHost are in the kernel's worker
+  (`createKernelOn` with `usb.bridge`, `UsbWorkerSide`); the owner's API is
+  `UsbRemote` (`WorkerKernel.usb`), "usb" messages both ways. attach() asks
+  the backend's `workerKey()` (WebUsbBackend: its ids, when no other
+  granted device has the same); with one, the worker opens the device
+  through its own `navigator.usb.getDevices()` (`openWebUsbByKey`, the web
+  worker entry's `openUsb`) and drives it there, no hop per transfer
+  (`runs: "worker"`). Otherwise, or when that fails, the backend stays on
+  the owner and the worker drives a `RemoteUsbBackend` whose every call is
+  a "call" message answered by a "reply" (data transferred; `runs:
+  "owner"`). The worker posts its state at each change and with the stats
+  (every 500 ms). WebUSB in dedicated workers: the spec's `USB` is
+  `[Exposed=(Worker,Window)]` and `requestDevice()` `[Exposed=Window]`;
+  Chromium's blink (webusb/usb.cc, main, read 2026-11-29) allows
+  `getDevices()` in a dedicated worker behind the runtime feature
+  WebUSBOnDedicatedWorkers (its intent to ship is from 2018) and rejects
+  `requestDevice()` outside a window. Whether stable Chrome has the
+  feature on was not checked in a browser; where the worker has no
+  `navigator.usb`, `openWebUsbByKey` finds nothing and the device runs on
+  the owner.
+- Snapshots: `DeviceSnapshots.usb` is the port count and the slots with a
+  device; a restore raises a connection change for those (the kernel's
+  restore notifier disconnects them and gives every URB back). Not a
+  checked device kind.
+- Backends: `WebUsbBackend` (`webUsbBackend(device)`, js/web/usb.ts: a thin
+  adapter; selectConfiguration() skips the current configuration;
+  listen() is navigator.usb's "disconnect" for this device), and
+  `FakeUsbBackend` (usb-fake.ts: WebUSB's rules, a bulk loopback, interrupt
+  and isochronous IN, a HID interface, vendor requests, stall, error
+  injection, unplug, a record of every call; full, high or super speed).
+  The CLI's `--usb` attaches one to port 1. Node has no real USB device.
+- Throughput of the fake's bulk loopback (2026-11-29, i7-10700K, Node
+  24.22, `usbtest bench 64`: 64 MiB, 4 URBs of 256 KiB each way, 4 runs):
+  UP inline 267-431 MB/s, UP in a worker 102-149 MB/s, 2 CPUs in a
+  worker 80-105 MB/s; in worker mode the fake runs on the owner (over
+  messages), which a WebUSB device opened in the worker does not; a real
+  device's limit is its bus (USB 2.0 bulk, 30-40 MB/s).
+- Test: `pnpm test:usb-host` (`test/usb-host.test.ts`, no kernel: the
+  imports on a memory of their own against the fake, inline and across a
+  MessageChannel; in `pnpm test`), and `pnpm test:usb`, which adds the
+  kernel end to end (`test/usb.test.ts` with `test/usb/usbtest.c`).
 
 ## virtio and virtio-gpu (`js/core/virtio.ts`, `virtio-gpu.ts`)
 
@@ -1585,7 +2033,13 @@ parts that are easy to get wrong.
 
 - `BlockHost` serves kwblk. Backends: `FileDisk` (`js/node/disk.ts`,
   `readSync`/`writeSync` straight into kernel memory, flush =
-  `fdatasync`, no discard), `HttpBase` (read-only HTTP Range base in
+  `fdatasync`, no discard), `OpfsDisk` (`js/core/opfs-disk.ts` over a
+  small directory interface, `OpfsDiskDir`; OPFS in `js/web/opfs.ts`, a
+  dedicated worker only: synchronous handles), a disk in 8 MiB extent files
+  with a two-slot header, no write cache, flush = `flush()` of each extent
+  written since the last, discard deletes a whole extent; data-disk.md,
+  Persistence in the browser, has its layout and rules;
+  `test/opfs-disk.test.ts` tests it over an in-memory directory, `HttpBase` (read-only HTTP Range base in
   256 KiB chunks, kept in memory; `open()` fetches the first chunk, then
   the `prefetch` below), `CowDisk` (a 4 KiB copy-on-write overlay
   over a base, in memory or in IndexedDB through `IdbStore` in
@@ -1621,15 +2075,19 @@ parts that are easy to get wrong.
 - `HttpBase` `background` (default: the distro header's, unless
   `prefetch` is false; `false` turns it off; not in the `http` spec):
   `[prefetch, background)`, the image's warm set, fetched once the
-  prefetch has settled, the image has been read from (it is often opened
-  while its kernel still loads) and then neither read nor requested for a
-  second, in
+  prefetch has settled and the guest has first read a chunk in that
+  range (it runs a command whose files are there: Debian's apt; a guest
+  that never does fetches none of it), from its start, in
   sequential streamed pieces of `maxRequest` (4 MiB), one at a time; a
   read waits only for its own chunks of the piece in flight and fetches
   later ones itself, and a piece skips chunks that are already here or
   on their way. Not with Save-Data (`navigator.connection.saveData`).
-  The chunks stay in memory like any other (Debian: about 17 MiB more).
-  `stats`: its end, bytes and state (`waiting` until the boot is quiet).
+  The chunks stay in memory like any other.
+  `stats`: its end, bytes and state (`waiting` until that read).
+  Why not once the boot is quiet: measured 2026-11-29 on unkernel.dev,
+  that made Debian's warm set with apt's `srcpkgcache.bin` (4 to 27 MiB)
+  23 MiB of a first visit's 31.5 MiB, for files most visitors never
+  read; `srcpkgcache.bin` is now out of the warm set (Debian's build.sh).
 - The distro image (`js/core/distro.ts`; `createKernel({ distro })`, the
   CLI's `--distro`): an erofs or ext4 file system labelled kwroot that the
   base initramfs of the bundle (`unkernel.wasm`) mounts under the root
@@ -1678,6 +2136,18 @@ parts that are easy to get wrong.
   record: every write drops it (`#dropAhead`), including one that lands
   while the fetch is in flight (`aheadPending`).
 - The persistence rules for the data disk are in data-disk.md.
+  `openDataDisk()`, `importDataDisk()`, `resetDataDisk()` and the `data`
+  spec take `backend: "idb" | "opfs"` (default "idb"). With "opfs" an
+  open or import outside a dedicated worker, or where OPFS is refused (no
+  secure context, `navigator.storage.getDirectory` missing or throwing),
+  rejects with an `OpfsUnavailableError`, a disk another worker holds with
+  a `DiskInUseError`; there is no snapshot mode. `dir` puts the disk in
+  another `OpfsDiskDir` (the tests' in-memory one). `dataDiskInfo()` reads
+  either store without opening it; `migrateDataDisk()` copies IndexedDB to
+  OPFS, one way (a fenced disk is refused); `fenceDataDisk()` sets the
+  IndexedDB disk aside; `clearMovedDataDisk()` removes a fenced disk's
+  blocks in batches, keeping its meta as a tombstone
+  (`IdbStore.removeBlocks()`, which checks the fence in each transaction).
 - kwsparse (`js/core/kwsparse.ts`, CLI `kernel/tools/kwsparse.mjs`):
   magic `KWSPARS1`, u64 LE size, u32 LE block size, u32 LE count, the
   sorted u64 LE block indices, then the blocks. Usually gzipped.
@@ -1725,40 +2195,79 @@ parts that are easy to get wrong.
 
 - `NetStack` is a user-mode stack that terminates the guest's frames:
   guest 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3. It handles ARP,
-  DHCP, DNS A (AAAA gets an empty answer), ping to the gateway and DNS
-  addresses, and TCP (MSS, window scaling, flow control, go-back-N
-  retransmit, FIN, RST). Each TCP connection goes to a backend (any object
-  with `connect` and `lookup`). `net` may also be a spec (Worker mode).
-- `directBackend()` (Node only, the CLI's default) uses host sockets and
-  `dns.lookup`. With `hostLoopback`, 10.0.2.2 goes to the host's 127.0.0.1.
-- `wispBackend()` multiplexes connections over one WebSocket to a Wisp v1
-  server. `DEFAULT_WISP_SERVERS` is the project's
-  `wss://wisp.pi0.io:6680/`. With several URLs, all are opened at once and
-  the first handshake wins.
-- The project's Wisp server has an allow list of Origins
-  (`http://localhost` is on it) and answers anything else, including no
-  Origin, with 404. Node's WebSocket sends no Origin, so the Node entry
-  and the CLI's `--net-wisp` send `Origin: http://localhost`
-  (`NODE_WISP_HEADERS`, overridable with `headers`; browsers ignore it).
+  DHCP, DNS A (AAAA gets an empty answer), ping, TCP (MSS, window
+  scaling, flow control, go-back-N retransmit, FIN, RST) and UDP flows.
+  Each TCP connection goes to a backend (any object with `connect` and
+  `lookup`), each UDP flow to its optional `udp`. `net` may also be a spec
+  (Worker mode).
+- The stack answers pings to the gateway and DNS addresses itself; an echo
+  request to another host (not one a tunnel routes: that goes to the
+  tunnel, net-tunnel.ts) goes to the backend's optional `ping` (3 s, at
+  most 64 in flight, more are dropped), and the reply carries the guest's
+  id, sequence and data. Neither built-in backend has `ping` (it is a hook
+  for other backends; `fetchRoutes` forwards it), and without it the
+  gateway answers ICMP administratively prohibited.
+- A UDP flow is a guest port and one remote address and port (replies
+  from anywhere else are not delivered); it closes after `UDP_IDLE_MS`
+  (60 s) idle, and past 256 flows the least recently used one goes. A
+  backend's ECONNREFUSED reaches the guest as ICMP port unreachable, and
+  so does UDP with no `udp` or to the subnet. Datagrams from the host may
+  exceed the MTU (kwnet takes any frame); the guest's may not (no IP
+  fragments, except to a tunnel).
+- `directBackend()` (Node only, the CLI's default) uses host sockets (a
+  connected `dgram` socket per UDP flow) and `dns.lookup`. With
+  `hostLoopback`, 10.0.2.2 goes to the host's 127.0.0.1.
+- `wispBackend()` multiplexes connections and UDP flows (stream type 2,
+  one DATA packet per datagram, no credit; dropped while the WebSocket
+  buffers more than 1 MiB) over one WebSocket to a Wisp v1 server. The
+  SDK names no server: the caller passes one (the page's is
+  `web/src/net.ts` DEFAULT_WISP_SERVERS, web.md). With several URLs, all
+  are opened at once and the first handshake wins. Logs carry the URLs.
+- `headers` are sent with the handshake where the WebSocket takes them
+  (Node, Deno, Bun; browsers ignore it). Node's WebSocket sends no Origin
+  of its own, and the SDK adds none.
+- The project's Wisp server, `wss://wisp.unkernel.dev:6680/` (port 443
+  does not answer), has an allow list of Origins (the page's, and
+  `http://localhost` for the dev server) and answers anything else,
+  including no Origin, with 404. It does not carry UDP, so the page's
+  guest has none beyond DHCP and DNS (except through a tunnel: tailnet
+  peers, and everything with a Tailscale exit node).
 - Wisp has no DNS, so the guest gets stable fake addresses from
-  198.18.0.0/15 and a bad name fails at connect time. It also has no
-  connect acknowledgement (a refused connect becomes a reset), no
-  half-close, and flow control in one direction only.
+  198.18.0.0/15 and a bad name fails at connect time (with a Tailscale
+  exit node chosen, NetStack forwards the guest's queries through the
+  tunnel instead and refuses the fake addresses given before, net.ts).
+  The table holds
+  2^17 - 1 names and, when full, gives the least recently used name's
+  address (by lookup or connect) to the new one. The `lookup` option
+  replaces the fake table with a real resolver; connect() sends an address
+  it did not hand out to the server as is. The option is a function, so
+  the worker's `wisp` spec cannot carry it.
+- Wisp v1 also has no connect acknowledgement (a refused connect becomes
+  a reset; v2 has an extension for one), no half-close (in v2 neither;
+  CLOSE ends both directions, so
+  `end()` sends nothing: closing on the guest's FIN would lose the replies
+  of clients that read after `shutdown(SHUT_WR)`), and flow control in one
+  direction only.
 - `fetchRoutes(inner, routes)` (`net-fetch.ts`) wraps a backend: the host
   names in `routes` resolve to reserved addresses in 198.51.100.0/24, and
   port 80 on them is a minimal HTTP/1.1 server (GET and HEAD, keep-alive,
   pipelined requests answered in order) that answers with `fetch()`: a
   string route rewrites the prefix (`http://HOST/p` to `BASE/p`) and
   forwards only Range, If-Range, If-Modified-Since and If-None-Match, a
-  function route gets a `Request`. Other ports on those addresses are refused; everything else
-  goes to `inner`. In a browser the target's CORS must allow those
+  function route gets a `Request`. Other ports on those addresses (https)
+  go to `inner` by the route's name (refused without an `inner`), UDP to
+  them is refused, and everything else goes to `inner` (`udp` only when
+  `inner` has it). In a browser the target's CORS must allow those
   four headers, and one that
   compresses must expose Content-Encoding (the answer is then chunked;
   unseen, the decoded body goes out with the encoded length). The wisp spec
   takes the string form as `routes` (`buildNet()`). The page routes
   `deb.debian.org` to a CORS mirror (`web/src/config.ts` DEFAULT_ROUTES,
   `?routes=0` turns it off).
-- Not implemented: IPv6, IP fragments, UDP beyond DHCP and DNS, ICMP beyond
-  10.0.2.2/3, SACK, timestamps and inbound connections. A raw-Ethernet
+- Not implemented: IPv6, IP fragments, ICMP other than echo, SACK,
+  timestamps and inbound connections and datagrams (except from a
+  tunnel's peers: `NetSpec.tailscale`; the guest then gets the tailnet
+  address on a `tailscale0` from the host through kwtty, and without it
+  10.0.2.15 is rewritten to the tailnet address). A raw-Ethernet
   relay backend is not useful: v86's relay gave DHCP but no upstream DNS
   or TCP.

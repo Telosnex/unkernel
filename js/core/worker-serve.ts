@@ -29,15 +29,24 @@
 
 import { diskState, type DeviceRegistry, type DiskState } from "./devices.ts";
 import { createKernelOn, type InstanceStats, type KernelInstance, type Platform } from "./instance.ts";
-import type { ExitResult } from "./kernel.ts";
+import type { ExitResult, Kernel } from "./kernel.ts";
 import { CowDisk, type BlockDevice } from "./block.ts";
+import { OpfsDisk } from "./opfs-disk.ts";
 import { BootError } from "./load.ts";
+import { RemoteTunnel } from "./net-tunnel.ts";
 import type { DisplayMode, DisplaySize } from "./display.ts";
-import type { SoundChunk, SoundSink } from "./sound.ts";
+import type { SoundChunk, SoundSink, SoundSource } from "./sound.ts";
 import { SoundRingWriter } from "./sound-ring.ts";
+import { SoundInQueue, SoundInRingReader } from "./sound-in-ring.ts";
+import { CameraFramesReader, type CameraChunkReader, type CameraSource } from "./camera.ts";
+import { CameraChunkQueue, ChunkRingReader, type ChunkCounts } from "./camera-chunks.ts";
+import { cameraCompressed, type CameraCodec } from "./camera-pixels.ts";
 import { sharedNow } from "./worker-devices.ts";
 import { SharedServer, applyEvdev } from "./worker-shared.ts";
 import { ShmShareServer, type ShmInfo } from "./shm.ts";
+import { serialTransfer, type SerialDown } from "./serial.ts";
+import { btTransfer, type BtDown } from "./bluetooth.ts";
+import { usbTransfer, type UsbBackend, type UsbDeviceKey } from "./usb.ts";
 import { VirglGpuBackend, type GpuInit, type GpuLink, type GpuReply, type GpuRequest } from "./gl-gpu.ts";
 import { SnapshotCommitError, awakeTimeout, receivedSnapshot, sentSnapshot, snapshotTransfer, type KernelSnapshot, type SnapshotHoldDecision, type SnapshotOptions } from "./snapshot.ts";
 import { type FromWorker, type ToWorker, type WorkerBootSpec, type WorkerExit, type WorkerPort } from "./worker-protocol.ts";
@@ -51,6 +60,8 @@ export interface ServeKernelOptions {
 	spawnCpu?: Platform["spawnCpu"];
 	/** Why spawnCpu cannot work in this worker (Platform.whyNoCpus). */
 	whyNoCpus?: Platform["whyNoCpus"];
+	/** Opens a WebUSB device of this worker's navigator.usb by its ids (js/web/usb.ts), for kwusb. */
+	openUsb?: (key: UsbDeviceKey) => Promise<UsbBackend | undefined>;
 	/** Starts the profiler's time sampler thread (Platform.spawnSampler), from this worker. */
 	spawnSampler?: Platform["spawnSampler"];
 }
@@ -67,6 +78,99 @@ const EXIT_SNAPSHOT_WAIT_MS = 60000;
 const awakeDelay = (ms: number) => new Promise<void>((r) => { awakeTimeout(r, ms); });
 /** While frame credits wait for a change, how often to look (a timer; it runs at the kernel's next yield). */
 const FRAME_POLL_MS = 16;
+
+/**
+ * The worker's capture source: the kernel's side of the capture ring
+ * (sound-in-ring.ts), or of the "sound-in-pcm" messages without it, which
+ * paces what the guest gets; the state changes go to the owner, whose
+ * source produces (worker-devices.ts SoundInBridge).
+ */
+function soundInSource(spec: { ring?: SharedArrayBuffer }, post: (msg: FromWorker) => void): SoundSource & { push(data: Float32Array, rate: number): void } {
+	const reader = spec.ring ? new SoundInRingReader(spec.ring) : undefined;
+	const queue = reader ? undefined : new SoundInQueue();
+	return {
+		onState: (state, event) => {
+			if (event === "start" && state.format) (reader ?? queue!).start(state.format.rate);
+			else if (event !== "start") (reader ?? queue!).stop();
+			post({ t: "sound-in-state", state, event });
+		},
+		read: (out, rate) => (reader ?? queue!).read(out, rate),
+		push: (data, rate) => queue?.push(data, rate),
+	};
+}
+
+/**
+ * The worker's camera source: the kernel's side of the frame mailbox
+ * (camera.ts CameraFrames), or the latest "camera-frame" message without
+ * it; the stream's starts and stops go to the owner, whose source makes
+ * the frames (worker-devices.ts CameraBridge). `gen` numbers the starts,
+ * so a frame of an earlier stream is never delivered. A compressed
+ * stream's chunks come through the chunk ring (camera-chunks.ts), or as
+ * "camera-chunk" messages into a queue here with the same rules; a key
+ * frame wanted (the guest's, or a chunk dropped here) and the controls go
+ * to the owner as messages.
+ */
+function cameraSource(spec: { frames?: SharedArrayBuffer; compressed?: CameraCodec[]; chunks?: SharedArrayBuffer }, post: (msg: FromWorker) => void): CameraSource & {
+	push(gen: number, data: Uint8Array, id?: Uint8Array): void;
+	pushChunk(gen: number, data: Uint8Array, key: boolean, at: number): void;
+} {
+	const reader = spec.frames ? new CameraFramesReader(spec.frames) : undefined;
+	const ring = spec.chunks ? new ChunkRingReader(spec.chunks) : undefined;
+	let gen = 0;
+	let latest: Uint8Array | null = null, latestId: Uint8Array | null = null;
+	/** the running compressed stream's queue (without the ring) */
+	let queue: CameraChunkQueue | null = null;
+	const wantKey = (g: number) => post({ t: "camera-key", gen: g });
+	return {
+		compressed: Array.isArray(spec.compressed) ? spec.compressed : [],
+		onStream: (format) => {
+			gen++;
+			latest = latestId = null;
+			queue = null;
+			const g = gen;
+			if (format && cameraCompressed(format.pixelFormat)) {
+				if (ring) ring.start(gen);
+				else queue = new CameraChunkQueue(format.bytes, () => wantKey(g));
+			} else ring?.start(0);
+			post({ t: "camera-state", format, gen });
+		},
+		chunkReader: (): CameraChunkReader => {
+			const g = gen;
+			if (ring) {
+				// (this stream's: the ring's totals less those at its start)
+				const base = ring.totals();
+				return {
+					read: (out) => (g === gen ? ring.read(out, () => wantKey(g)) : null),
+					counts: (): ChunkCounts => {
+						const now = ring.totals();
+						return Object.fromEntries(Object.entries(now).map(([k, v]) => [k, v - base[k as keyof ChunkCounts]])) as unknown as ChunkCounts;
+					},
+				};
+			}
+			const q = queue ?? new CameraChunkQueue(0, () => {});
+			return { read: (out) => q.read(out), counts: () => ({ ...q.gate.counts }) };
+		},
+		keyFrame: () => wantKey(gen),
+		onControls: (format) => post({ t: "camera-controls", format, gen }),
+		read: (out) => {
+			if (reader) return reader.read(out, gen);
+			if (!latest || latest.length !== out.length) return false;
+			out.set(latest);
+			return true;
+		},
+		// the id the owner's store gave the frame read last (camera.ts CameraFrameStore)
+		frameId: () => (reader ? reader.id() : latestId),
+		push: (g, data, id) => {
+			if (g !== gen) return;
+			latest = data;
+			latestId = id instanceof Uint8Array && id.length === 16 ? id : null;
+		},
+		pushChunk: (g, data, key, at) => {
+			if (g !== gen || !queue || !(data instanceof Uint8Array)) return;
+			queue.push(data, !!key, typeof at === "number" && Number.isFinite(at) ? at : undefined);
+		},
+	};
+}
 
 /**
  * The worker's sound sink. With a sound ring (sound-ring.ts) the PCM and a
@@ -130,6 +234,7 @@ function cloneableExit(res: ExitResult): WorkerExit {
 /** Serve one kernel over `port`, for as long as the worker lives. */
 export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}): void {
 	let instance: KernelInstance | undefined;
+	let tunnel: RemoteTunnel | undefined;
 	let booting = false;
 	const abort = new AbortController();
 	const post = (msg: FromWorker, transfer?: ArrayBuffer[]) => port.post(msg, transfer);
@@ -186,10 +291,45 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		vsockBytes = 0;
 		if (packets.length) post({ t: "vsock", packets }, packets.map((p) => p.buffer as ArrayBuffer));
 	};
+	// The owner's packets delivered to the kernel, for a commit to check that none is on the way
+	// (a snapshot with host file systems, whose 9p servers run on the owner).
+	let vsockIn = 0;
+	const deliverVsock = (kernel: Kernel, pkt: Uint8Array) => {
+		vsockIn++;
+		kernel.vsock.deliver(pkt);
+	};
 	const onVsockPacket = (pkt: Uint8Array) => {
 		vsockBytes += pkt.length;
 		if (vsockOut.push(pkt) === 1) queueMicrotask(flushVsock);
 		if (vsockBytes >= 65536 || vsockOut.length >= 64) flushVsock();
+	};
+
+	// kwserial's requests for the owner's ports: one batch per microtask (the kernel's next
+	// suspension), or at once from inside the import past 64 requests or 64 KiB of writes.
+	let serialOut: SerialDown[] = [];
+	let serialBytes = 0;
+	const flushSerial = () => {
+		const ops = serialOut;
+		serialOut = [];
+		serialBytes = 0;
+		if (ops.length) post({ t: "serial", ops }, serialTransfer(ops));
+	};
+	const onSerial = (m: SerialDown) => {
+		if (m.op === "write") serialBytes += m.data.length;
+		if (serialOut.push(m) === 1) queueMicrotask(flushSerial);
+		if (serialBytes >= 65536 || serialOut.length >= 64) flushSerial();
+	};
+
+	// kwbt's packets for the owner's controller: one batch per microtask, or at once past 64.
+	let btOut: BtDown[] = [];
+	const flushBt = () => {
+		const ops = btOut;
+		btOut = [];
+		if (ops.length) post({ t: "bt", ops }, btTransfer(ops));
+	};
+	const onBt = (m: BtDown) => {
+		if (btOut.push(m) === 1) queueMicrotask(flushBt);
+		if (btOut.length >= 64) flushBt();
 	};
 
 	const onOutput = (bytes: Uint8Array) => {
@@ -225,6 +365,8 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 	// The display size the owner last sent, and the frame credits waiting.
 	let displaySize: boolean | DisplaySize = false;
 	let sound: ReturnType<typeof soundSink> | undefined;
+	let soundIn: ReturnType<typeof soundInSource> | undefined;
+	let camera: ReturnType<typeof cameraSource> | undefined;
 	let shared: SharedServer | undefined;
 	/** kwshm reads in place on the owner's thread (a shared kernel memory with the shared transport). */
 	let shmShare: ShmShareServer | undefined;
@@ -278,9 +420,14 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 
 	const boot = async (spec: WorkerBootSpec) => {
 		let vm: KernelInstance;
+		// The tunnel of net.tailscale runs on the owner; its packets cross as messages.
+		if (spec.netTunnel) tunnel = new RemoteTunnel((packets) => post({ t: "tunnel", packets }, packets.map((p) => p.buffer as ArrayBuffer)), spec.netTunnel,
+			() => post({ t: "tunnel-reset" }));
 		kinds = (spec.disks ?? []).map((d) => d.kind);
 		displaySize = spec.display ?? false;
 		if (spec.sound) sound = soundSink(spec.sound, post);
+		if (spec.soundIn) soundIn = soundInSource(spec.soundIn, post);
+		if (spec.camera) camera = cameraSource(spec.camera, post);
 		if (spec.shared) shared = new SharedServer(spec.shared, post, (msg) => post({ t: "log", msg }));
 		try {
 			vm = await createKernelOn({
@@ -294,6 +441,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				disks: spec.disks,
 				distro: spec.distro,
 				net: spec.net,
+				netTunnel: tunnel,
 				onDiskError: (index, err) => {
 					const e = err as Error | undefined;
 					post({ t: "disk-error", index, error: { name: e?.name ?? "Error", message: e?.message ?? String(err), stack: e?.stack } });
@@ -319,9 +467,14 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				} : undefined,
 				onInput: spec.display ? (s) => post({ t: "input-state", mask: (s.keyboard ? 1 : 0) | (s.mouse ? 2 : 0) | (s.tablet ? 4 : 0) }) : undefined,
 				sound: sound ?? false,
+				soundIn: soundIn ?? false,
+				camera: camera ?? false,
 				// The protocol (VsockHost) runs on the owner; this side passes the packets.
-				vsock: spec.vsock ? { raw: { onPacket: onVsockPacket, onInit: (guestCid, rxMax) => post({ t: "vsock-ready", guestCid, rxMax }) } } : false,
+				vsock: spec.vsock ? { raw: { onPacket: onVsockPacket, onInit: (guestCid, rxMax) => post({ t: "vsock-ready", guestCid, rxMax }), keep: spec.vsockKeep } } : false,
 				shm: !!spec.shm,
+				serial: spec.serial ? { ports: spec.serial, raw: { send: onSerial } } : false,
+				bluetooth: spec.bluetooth ? { raw: { send: onBt } } : false,
+				usb: spec.usb ? { ports: spec.usb, bridge: { post: (m) => post({ t: "usb", m }, usbTransfer(m)), openLocal: options.openUsb } } : false,
 				gpu: !!spec.gpu,
 				gpuBackend: spec.gpu === "virgl" ? new VirglGpuBackend(gpuLink, (msg) => post({ t: "log", msg })) : undefined,
 				onOutput,
@@ -351,7 +504,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		}
 		shared?.attach({
 			kernel: vm.kernel, write: (bytes) => vm.write(bytes), resize: (cols, rows) => vm.resize(cols, rows), evdev: vm.evdev,
-			vsock: spec.vsock ? (pkt) => vm.kernel.vsock.deliver(pkt) : undefined,
+			vsock: spec.vsock ? (pkt) => deliverVsock(vm.kernel, pkt) : undefined,
 			shmRead: spec.shm ? (seq, id, offset, length) => {
 				// Inside the clock import (or a kick): a copy now, the bytes transferred.
 				let data: Uint8Array;
@@ -371,13 +524,18 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		void vm.output.pipeTo(new WritableStream()).catch(() => {});
 		const stats = (): InstanceStats => (spec.compileMs === undefined ? vm.stats() : { ...vm.stats(), compileMs: spec.compileMs });
 		post({ t: "started", cmdline: vm.cmdline, memoryMiB: vm.memoryMiB, memory64: vm.memory64, stats: stats(), disks: disks(), skipped: vm.skippedDisks, distro: vm.distro });
-		const timer = setInterval(() => post({ t: "stats", stats: stats(), disks: disks() }), spec.statsIntervalMs);
+		const timer = setInterval(() => {
+			post({ t: "stats", stats: stats(), disks: disks() });
+			vm.usbWorker?.postState();
+		}, spec.statsIntervalMs);
 		void vm.exited.then(async (res) => {
 			clearInterval(timer);
 			clearInterval(pollTimer);
 			shared?.detach();
 			flush();
 			flushVsock();
+			flushSerial();
+			flushBt();
 			// The owner ends the worker when it gets "exit": let every snapshot's result go out
 			// first (one with stop or a commit ends the kernel), then saves in flight commit.
 			// Both waits count awake time, so the timers of a worker frozen in a background
@@ -400,7 +558,13 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 
 	const diskOp = async (index: number, op: "detach" | "export"): Promise<unknown> => {
 		const d = byIndex.get(index);
-		if (!(d instanceof CowDisk)) throw new Error(`disk ${index} is ${d ? "not a CowDisk" : "not attached"}`);
+		if (d instanceof OpfsDisk) {
+			// Detach: the requests in flight finish, the files are flushed and closed (the lock too).
+			if (op === "export") return d.exportParts();
+			await d.detach();
+			return undefined;
+		}
+		if (!(d instanceof CowDisk)) throw new Error(`disk ${index} is ${d ? "not a CowDisk or an OpfsDisk" : "not attached"}`);
 		if (op === "export") return d.exportParts();
 		d.detach();
 		await d.saving?.catch(() => {});
@@ -464,7 +628,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 					reject(signal.reason as Error);
 				}, { once: true });
 				try {
-					post({ t: "snapshot-held", id, snapshot: sentSnapshot(snap) }, snapshotTransfer(snap.memory));
+					post({ t: "snapshot-held", id, snapshot: sentSnapshot(snap), vsockIn }, snapshotTransfer(snap.memory));
 				} catch (e) {
 					commits.delete(id);
 					reject(new Error(`the snapshot could not be posted: ${(e as Error)?.message ?? e}`));
@@ -549,9 +713,33 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		case "sound-queued":
 			sound?.report(msg.seq, msg.frames, msg.at);
 			break;
+		case "sound-in-pcm":
+			soundIn?.push(msg.data, msg.rate);
+			break;
+		case "camera-frame":
+			camera?.push(msg.gen, msg.data, msg.id);
+			break;
+		case "camera-chunk":
+			camera?.pushChunk(msg.gen, msg.data, msg.key, msg.at);
+			break;
 		case "vsock":
-			if (instance) for (const p of msg.packets) instance.kernel.vsock.deliver(p);
+			if (instance) for (const p of msg.packets) deliverVsock(instance.kernel, p);
 			shared?.vsockAck();
+			break;
+		case "tunnel":
+			tunnel?.deliver(msg.packets);
+			break;
+		case "tunnel-config":
+			tunnel?.configure(msg.config);
+			break;
+		case "serial":
+			if (instance) for (const m of msg.ops) instance.kernel.serial.receive(m);
+			break;
+		case "bt":
+			if (instance) for (const m of msg.ops) instance.kernel.bluetooth.receive(m);
+			break;
+		case "usb":
+			instance?.usbWorker?.receive(msg.m);
 			break;
 		case "shm": {
 			// Runs here, where the kernel's memory is: a read copies once and transfers the bytes.

@@ -38,7 +38,7 @@ async function withFake(kind: FakeDecoderKind, opts: VaOptions, fn: (g: Guest, h
 	const host = startVa(prepareVa(opts, true, (m) => logs.push(m)), g.vsock, (m) => logs.push(m))!;
 	try {
 		g.connect();
-		await g.call({ op: "hello", version: 4 });
+		await g.call({ op: "hello", version: 5 });
 		await fn(g, host, logs);
 	} finally {
 		host.shutdown();
