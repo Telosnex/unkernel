@@ -172,8 +172,16 @@ http); `?datastore=idb|opfs` overrides it for one load (`web/src/config.ts`).
 - OPFS: one file per 8 MiB of disk (`e<N>`), created on its first write and
   never pre-sized; a missing extent reads as zeros, a short one zeros past
   its end. A wholly discarded extent is deleted; other discards write
-  zeros only up to the file's length. No write cache: a guest write is a
-  synchronous `write()`, a flush is `flush()` on every extent written since
+  zeros only up to the file's length. With an AES-GCM `key`, each file
+  holds up to 2048 slots of 4124 bytes (12-byte random IV, ciphertext for
+  4096 bytes, 16-byte tag), bound to the store and logical block number.
+  The header holds a sealed key check. A missing, short or all-zero slot
+  reads as zeros; full-block discards/write-zeroes leave empty slots.
+  Unlike an IndexedDB transaction, an OPFS slot can tear after an OS crash
+  or power loss. A full nonzero slot that fails authentication gives the
+  guest EIO, not zeros. No write cache: a guest write seals the blocks
+  asynchronously if encrypted, then writes the extent synchronously;
+  a flush is `flush()` on every extent written since
   the last one and completes once the requests before it have; after a
   crash a write since the last completed flush may or may not have landed
   (FileDisk's semantics, which ext4's journal handles). Handles open

@@ -467,7 +467,7 @@ export interface DataDiskNameOptions {
 	/** Format version, default DATA_DISK_VERSION. */
 	version?: string;
 	log?: (msg: string) => void;
-	/** Encrypt the store (IdbStoreOptions.key); use a version of its own, so that no unencrypted store has its name. IndexedDB only: backend "opfs" refuses a key. */
+	/** Encrypt the store with AES-GCM; use a version of its own, so that no unencrypted store has its name. */
 	key?: CryptoKey | null;
 	/** Default "idb". */
 	backend?: DataDiskBackend;
@@ -555,12 +555,8 @@ export function openDataDisk(o: OpenDataDiskOptions & { backend: "opfs" }): Prom
 export function openDataDisk(o: OpenDataDiskOptions & { backend?: "idb" }): Promise<CowDisk>;
 export function openDataDisk(o: OpenDataDiskOptions): Promise<CowDisk | OpfsDisk>;
 export function openDataDisk(o: OpenDataDiskOptions): Promise<CowDisk | OpfsDisk> {
-	if (o.backend === "opfs" && o.key) return Promise.reject(new Error(NO_OPFS_KEY));
 	return o.backend === "opfs" ? openOpfsDataDisk(o) : openIdbDataDisk(o);
 }
-
-/** OpfsDisk does not encrypt, so a key with backend "opfs" is refused rather than ignored. */
-const NO_OPFS_KEY = 'the OPFS data disk is not encrypted; a key needs backend "idb"';
 
 async function decodeTemplate(template: OpenDataDiskOptions["template"]): Promise<KwsparseImage> {
 	const tpl = "indices" in template ? template : decodeKwsparse(await gunzipIfNeeded(template));
@@ -637,18 +633,18 @@ async function openIdbDataDisk({ name = DATA_DISK_NAME, version = DATA_DISK_VERS
 }
 
 /** The OpfsDisk of a data disk (its meta file taken: the lock), in a dedicated worker. */
-async function openOpfsDisk(name: string, version: string, { dir, log, onError, waitMs }: { dir?: OpfsDiskDir; log?: (m: string) => void; onError?: (e: unknown) => void; waitMs?: number }): Promise<OpfsDisk> {
+async function openOpfsDisk(name: string, version: string, { dir, log, onError, waitMs, key }: Pick<OpenDataDiskOptions, "dir" | "log" | "onError" | "waitMs" | "key">): Promise<OpfsDisk> {
 	const id = `${name}-${version}`;
-	return OpfsDisk.open(dir ?? await opfsDiskDir(id), { name: `kwdisk:${id}`, log, onError, waitMs });
+	return OpfsDisk.open(dir ?? await opfsDiskDir(id), { name: `kwdisk:${id}`, log, onError, waitMs, key });
 }
 
 async function openOpfsDataDisk({ name = DATA_DISK_NAME, version = DATA_DISK_VERSION, template, mode = "persistent", size,
-	log = (m) => console.warn(m), onError, waitMs, dir }: OpenDataDiskOptions): Promise<OpfsDisk> {
+	log = (m) => console.warn(m), onError, waitMs, dir, key }: OpenDataDiskOptions): Promise<OpfsDisk> {
 	if (mode !== "persistent") throw new Error("the OPFS data disk has no snapshot mode (use the IndexedDB backend for an in-memory copy)");
 	const tpl = await decodeTemplate(template);
 	const want = wantSize(tpl, size);
 	const idOf = (n: number) => dataDiskStore(n, { name, version }).identity;
-	const disk = await openOpfsDisk(name, version, { dir, log, onError, waitMs });
+	const disk = await openOpfsDisk(name, version, { dir, log, onError, waitMs, key });
 	try {
 		if (!disk.complete) {
 			if (disk.header) log(`[host] data disk: OPFS kwdisk/${name}-${version} was cut off while it was being made (${disk.header.origin ?? "a format"}): made again from the template`);
@@ -689,14 +685,13 @@ async function warnOtherVersions(name: string, version: string, log: (msg: strin
  * With backend "opfs" this runs only in a dedicated worker (OpenDataDiskOptions).
  */
 export async function importDataDisk(bytes: Uint8Array | ArrayBuffer, { name = DATA_DISK_NAME, version = DATA_DISK_VERSION, size, log, key, backend = "idb", waitMs, dir }: DataDiskNameOptions & { size?: number; waitMs?: number } = {}): Promise<{ size: number; blocks: number }> {
-	if (backend === "opfs" && key) throw new Error(NO_OPFS_KEY);
 	const img = decodeKwsparse(await gunzipIfNeeded(bytes));
 	if (img.blockSize !== BLOCK) throw new Error(`block size ${img.blockSize}, need ${BLOCK}`);
 	if (size !== undefined && img.size !== size)
 		throw new Error(`the image is ${img.size} bytes, the data disk is ${size}`);
 	const { store, identity } = dataDiskStore(img.size, { name, version, log, key });
 	if (backend === "opfs") {
-		const disk = await openOpfsDisk(name, version, { dir, log, waitMs });
+		const disk = await openOpfsDisk(name, version, { dir, log, waitMs, key });
 		try {
 			await disk.format({ identity, size: img.size, image: img, origin: "imported" });
 		} finally {
@@ -882,7 +877,7 @@ export interface MigrateDataDiskOptions extends DataDiskNameOptions {
 }
 
 /**
- * Copy the IndexedDB data disk to OPFS, one way (in a dedicated worker; the
+ * Copy an unencrypted IndexedDB data disk to unencrypted OPFS, one way (in a dedicated worker; the
  * disk attached in neither place, the caller holding the one-tab lock),
  * replacing the OPFS disk. The records are read in batches by key range,
  * never all at once, after a check that the copy fits beside the IndexedDB
@@ -897,7 +892,8 @@ export interface MigrateDataDiskOptions extends DataDiskNameOptions {
  * the IndexedDB blocks.
  */
 export async function migrateDataDisk({ name = DATA_DISK_NAME, version = DATA_DISK_VERSION, log, onProgress, checkSpace = true,
-	batch = 1024, waitMs, dir }: MigrateDataDiskOptions = {}): Promise<{ identity: string; blocks: number; bytes: number; uid: string; gen: number; kept: boolean }> {
+	batch = 1024, waitMs, dir, key }: MigrateDataDiskOptions = {}): Promise<{ identity: string; blocks: number; bytes: number; uid: string; gen: number; kept: boolean }> {
+	if (key) throw new DiskKeyError("migration with a key is not supported");
 	const why = dir ? null : opfsDiskBlocker();
 	if (why) throw new OpfsUnavailableError(why);
 	const { store } = dataDiskStore(0, { name, version, log });
@@ -906,8 +902,8 @@ export async function migrateDataDisk({ name = DATA_DISK_NAME, version = DATA_DI
 		const m = await store.meta();
 		if (m.reset || !m.initialized || m.identity === undefined) throw new Error(`IndexedDB ${store.name} holds no data disk`);
 		if (isFencedIdentity(m.identity)) throw new Error(`IndexedDB ${store.name} was moved to OPFS already (the move is one way)`);
-		// Its records are ciphertext, and the OPFS disk is not encrypted (NO_OPFS_KEY).
-		if (m.encrypted) throw new Error(`IndexedDB ${store.name} is encrypted; the OPFS data disk is not`);
+		// This migration only copies unencrypted blocks.
+		if (m.encrypted) throw new Error(`IndexedDB ${store.name} is encrypted; migration of encrypted disks is not supported`);
 		const identity = m.identity;
 		const size = identitySize(identity, name, version);
 		if (size === undefined) throw formatError(`IndexedDB ${store.name} holds "${identity}", not a data disk of this format`);

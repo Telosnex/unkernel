@@ -7,8 +7,8 @@
 // (OpfsDiskDir, OpfsSyncFile), so that it can be tested without a browser.
 //
 // Like FileDisk (node/disk.ts) it has no write cache: a guest write is a
-// synchronous write() into the extent file, and a guest flush is flush() on
-// every extent file written since the last flush. Crash semantics are a
+// write() into the extent file (after sealing if encrypted). A guest flush
+// is flush() on every extent file written since the last flush. Crash semantics are a
 // file's: after a crash any write since the last completed flush may or may
 // not have landed, and a flush completes only once everything before it is
 // durable.
@@ -26,7 +26,9 @@
 //               by its length, not its allocated blocks, and keeps the quota
 //               of a truncated file while its handle is open. A missing
 //               extent reads as zeros, and a short one reads zeros past its
-//               end.
+//               end. With encryption each logical 4 KiB block has a fixed
+//               slot (nonce | ciphertext | tag); absent/short/all-zero slots
+//               stand for zero blocks. A full nonzero slot must authenticate.
 // Anything else in the directory is ignored (and removed by a format).
 //
 // The header holds the identity (what the disk is: the data disk's
@@ -51,9 +53,11 @@
 // has to wait chains on the extent's tail, and later ones wait for it.
 
 import { F_DISCARD, F_FLUSH, F_WRITE_ZEROES, FlushTracker, type BlockDevice, type DiskSnapshotState, type MaybePromise } from "./block.ts";
+import { BLOCK_CIPHER_OVERHEAD, BlockCipher, DiskKeyError } from "./block-cipher.ts";
 import { isZeroBlock, kwsparseHeader } from "./kwsparse.ts";
 
 const BLOCK = 4096;
+const RECORD = BLOCK + BLOCK_CIPHER_OVERHEAD;
 /** The extent size of a new disk. */
 export const OPFS_EXTENT = 8 * 1048576;
 const SLOT = 4096;
@@ -61,6 +65,12 @@ const MAGIC = "KWOPFSH1";
 const META = "meta";
 const ZEROS = new Uint8Array(1048576);
 const noop = () => {};
+
+/** Don't complete a split request on the first failure while other pieces still use its buffers/handles. */
+const join = (pieces: Promise<void>[]): Promise<void> => Promise.all(pieces).then(noop, async (err: unknown) => {
+	await Promise.allSettled(pieces);
+	throw err;
+});
 
 /** A file opened for synchronous I/O (the subset of FileSystemSyncAccessHandle the disk uses). */
 export interface OpfsSyncFile {
@@ -101,7 +111,9 @@ export interface OpfsHeader {
 	/** What the disk is (the data disk: "<name>-<version> size=<bytes> bs=4096"). */
 	identity: string;
 	size: number;
-	/** Bytes per extent file. */
+	/** Encrypted slots: BlockCipher's sealed key check (JSON byte array). Absent on a plaintext disk. */
+	cipher?: number[];
+	/** Logical bytes per extent. */
 	extent: number;
 	uid: string;
 	/** The write generation (snapshots). */
@@ -118,6 +130,8 @@ export interface OpfsHeader {
 }
 
 export interface OpfsDiskOptions {
+	/** Encrypt the blocks with this AES-GCM key (it may be non-extractable). */
+	key?: CryptoKey | null;
 	/** For messages and the snapshot identity, e.g. "kwdisk:kwdata-v1". */
 	name: string;
 	log?: (msg: string) => void;
@@ -247,7 +261,7 @@ export class OpfsDisk implements BlockDevice {
 	header: OpfsHeader | null;
 	/** A finished format: the disk may be used. */
 	complete: boolean;
-	/** Bytes per extent file. */
+	/** Logical bytes per extent. */
 	extent: number;
 	maxOpen: number;
 	flushes: FlushTracker = new FlushTracker();
@@ -258,6 +272,7 @@ export class OpfsDisk implements BlockDevice {
 	seeded = false;
 	/** Detached or closed: every request fails. */
 	detached = false;
+	readonly #cipher: BlockCipher | null;
 	#meta: OpfsSyncFile | null;
 	/** Extents that exist as files. */
 	#present = new Set<number>();
@@ -273,9 +288,10 @@ export class OpfsDisk implements BlockDevice {
 	#sealed = true;
 
 	/** Use OpfsDisk.open(). */
-	constructor(dir: OpfsDiskDir, meta: OpfsSyncFile, header: OpfsHeader | null, names: string[], { name, log, onError, maxOpen = 128 }: OpfsDiskOptions) {
+	constructor(dir: OpfsDiskDir, meta: OpfsSyncFile, header: OpfsHeader | null, names: string[], { name, log, onError, maxOpen = 128, key }: OpfsDiskOptions) {
 		this.dir = dir;
 		this.name = name;
+		this.#cipher = key ? new BlockCipher(key, name) : null;
 		this.log = log ?? ((m) => console.warn(m));
 		this.onError = onError ?? null;
 		this.maxOpen = Math.max(1, maxOpen);
@@ -315,11 +331,24 @@ export class OpfsDisk implements BlockDevice {
 			const n = readAll(meta, head, 0);
 			const header = decodeHeader(head.subarray(0, n));
 			const disk = new OpfsDisk(dir, meta, header, await dir.list(), opts);
+			await disk.#checkKey();
 			await disk.measure(); // the extents' lengths, so the first stats (the page's attach line) have them
 			return disk;
 		} catch (e) {
 			try { meta.close(); } catch {}
 			throw e;
+		}
+	}
+
+	/** Check before any format (even a cut-off one), grow or guest I/O. */
+	async #checkKey(): Promise<void> {
+		const check = this.header?.cipher;
+		if (check !== undefined) {
+			if (!this.#cipher) throw new DiskKeyError(`${this.name}: the store is encrypted; no key was given`);
+			if (!Array.isArray(check)) throw new DiskKeyError(`${this.name}: invalid key check`);
+			await this.#cipher.verify(Uint8Array.from(check));
+		} else if (this.#cipher && (this.header || this.#present.size)) {
+			throw new DiskKeyError(`${this.name}: the store is not encrypted; a key was given`);
 		}
 	}
 
@@ -497,9 +526,80 @@ export class OpfsDisk implements BlockDevice {
 
 	#put(f: OpfsSyncFile, x: number, data: Uint8Array, at: number): void {
 		const n = f.write(data, { at });
-		if (n !== data.length) throw new Error(`${this.name}: short write to extent ${x} (${n} of ${data.length} bytes)`);
 		if (at + n > (this.#sizes.get(x) ?? 0)) this.#sizes.set(x, at + n);
 		this.#dirty.add(x);
+		if (n !== data.length) throw new Error(`${this.name}: short write to extent ${x} (${n} of ${data.length} bytes)`);
+	}
+
+	/** Read plaintext into out. Encrypted I/O batches adjacent slots into one file read. */
+	#readIn(f: OpfsSyncFile | null, x: number, at: number, out: Uint8Array): MaybePromise<void> {
+		if (f && this.#cipher) return this.#readSealed(f, x, at, out);
+		const n = f ? readAll(f, out, at) : 0;
+		if (n < out.length) out.fill(0, n);
+	}
+
+	async #readSealed(f: OpfsSyncFile, x: number, at: number, out: Uint8Array): Promise<void> {
+		const first = Math.floor(at / BLOCK), end = Math.ceil((at + out.length) / BLOCK);
+		const raw = new Uint8Array((end - first) * RECORD);
+		const n = readAll(f, raw, first * RECORD);
+		const blocks = await Promise.all(Array.from({ length: end - first }, (_, i) => {
+			const rec = raw.subarray(i * RECORD, (i + 1) * RECORD);
+			if ((i + 1) * RECORD > n || isZeroBlock(rec)) return null;
+			return this.#cipher!.open(x * this.extent / BLOCK + first + i, rec);
+		}));
+		// Never deliver bytes to the guest after an authentication failure.
+		for (let i = 0; i < blocks.length; i++) {
+			const p = (first + i) * BLOCK - at;
+			const dst = out.subarray(Math.max(0, p), p + BLOCK), skip = Math.max(0, -p);
+			const block = blocks[i];
+			if (block) dst.set(block.subarray(skip, skip + dst.length));
+			else dst.fill(0);
+		}
+	}
+
+	#writeIn(f: OpfsSyncFile, x: number, at: number, data: Uint8Array): MaybePromise<void> {
+		if (this.#cipher) return this.#writeSealed(f, x, at, data);
+		this.#put(f, x, data, at);
+	}
+
+	/** Encrypt whole blocks in parallel, preserving untouched bytes of the two edge blocks. */
+	async #writeSealed(f: OpfsSyncFile, x: number, at: number, data: Uint8Array, zeroing = false): Promise<void> {
+		const first = Math.floor(at / BLOCK), end = Math.ceil((at + data.length) / BLOCK);
+		const raw = new Uint8Array((end - first) * RECORD);
+		await Promise.all(Array.from({ length: end - first }, async (_, i) => {
+			const p = (first + i) * BLOCK - at;
+			let block: Uint8Array = data.subarray(Math.max(0, p), p + BLOCK);
+			if (block.length < BLOCK) {
+				const old = new Uint8Array(BLOCK);
+				await this.#readSealed(f, x, (first + i) * BLOCK, old);
+				old.set(block, Math.max(0, -p));
+				block = old;
+			}
+			if (!zeroing || !isZeroBlock(block)) raw.set(await this.#cipher!.seal(x * this.extent / BLOCK + first + i, block), i * RECORD);
+		}));
+		if (zeroing && isZeroBlock(raw)) this.#zeroIn(f, x, first * RECORD, raw.length);
+		else {
+			// A short final slot is a hole. Before extending past it, clear its
+			// prefix or it would become a full, nonzero, unauthentic record.
+			const size = this.#sizes.get(x)!;
+			if (first * RECORD > size && size % RECORD) this.#zeroIn(f, x, size - size % RECORD, size % RECORD);
+			this.#put(f, x, raw, first * RECORD);
+		}
+	}
+
+	/** Zero full slots directly, preserving neighbours at sub-block boundaries. Never extend the file. */
+	async #zeroSealed(f: OpfsSyncFile, x: number, at: number, count: number): Promise<void> {
+		const end = Math.min(at + count, Math.floor(f.getSize() / RECORD) * BLOCK);
+		if (end <= at) return;
+		if (at % BLOCK) {
+			const n = Math.min(end - at, BLOCK - at % BLOCK);
+			await this.#writeSealed(f, x, at, ZEROS.subarray(0, n), true);
+			at += n;
+		}
+		const whole = Math.floor((end - at) / BLOCK);
+		if (whole) this.#zeroIn(f, x, at / BLOCK * RECORD, whole * RECORD);
+		at += whole * BLOCK;
+		if (end > at) await this.#writeSealed(f, x, at, ZEROS.subarray(0, end - at), true);
 	}
 
 	/** Bytes [at, at + n) of extent x read as zeros: written as zeros up to the file's length (beyond it they are zeros already). */
@@ -557,10 +657,7 @@ export class OpfsDisk implements BlockDevice {
 		for (const v of views) {
 			for (const [x, at, s, e] of this.#pieces(o, v.length)) {
 				const sub = v.subarray(s, e);
-				const run = (f: OpfsSyncFile | null) => {
-					const n = f ? readAll(f, sub, at) : 0;
-					if (n < sub.length) sub.fill(0, n);
-				};
+				const run = (f: OpfsSyncFile | null) => this.#readIn(f, x, at, sub);
 				const r = this.#serial(x, () => {
 					const f = this.#file(x, false);
 					return f instanceof Promise ? f.then(run) : run(f);
@@ -571,7 +668,7 @@ export class OpfsDisk implements BlockDevice {
 		}
 		if (!waits) return;
 		this.stats.waits++;
-		return Promise.all(waits).then(noop);
+		return join(waits);
 	}
 
 	write(off: number, views: Uint8Array[]): MaybePromise<unknown> {
@@ -588,8 +685,8 @@ export class OpfsDisk implements BlockDevice {
 		for (const v of views) {
 			for (const [x, at, s, e] of this.#pieces(o, v.length)) {
 				// A request that waits takes a copy: the guest's pages need not stay as they are.
-				const data = this.#ready(x, true) ? v.subarray(s, e) : v.slice(s, e);
-				const run = (f: OpfsSyncFile | null) => this.#put(f!, x, data, at);
+				const data = !this.#cipher && this.#ready(x, true) ? v.subarray(s, e) : v.slice(s, e);
+				const run = (f: OpfsSyncFile | null) => this.#writeIn(f!, x, at, data);
 				let r: MaybePromise<void>;
 				try {
 					r = this.#serial(x, () => {
@@ -606,7 +703,7 @@ export class OpfsDisk implements BlockDevice {
 		}
 		if (!waits) return;
 		this.stats.waits++;
-		return Promise.all(waits);
+		return join(waits);
 	}
 
 	discard(off: number, len: number): MaybePromise<unknown> {
@@ -632,7 +729,10 @@ export class OpfsDisk implements BlockDevice {
 					if (!this.#present.has(x)) return;
 					if (whole) return this.#drop(x);
 					const f = this.#file(x, false);
-					const run = (h: OpfsSyncFile | null) => { if (h) this.#zeroIn(h, x, at, e - s); };
+					const run = (h: OpfsSyncFile | null) => {
+						if (!h) return;
+						return this.#cipher ? this.#zeroSealed(h, x, at, e - s) : this.#zeroIn(h, x, at, e - s);
+					};
 					return f instanceof Promise ? f.then(run) : run(f);
 				});
 			} catch (err) {
@@ -643,7 +743,7 @@ export class OpfsDisk implements BlockDevice {
 		}
 		if (!waits) return;
 		this.stats.waits++;
-		return Promise.all(waits);
+		return join(waits);
 	}
 
 	/** flush() every extent written since the last flush, once the requests before this one have finished. */
@@ -702,7 +802,8 @@ export class OpfsDisk implements BlockDevice {
 		this.#dirty.clear();
 		this.complete = false;
 		this.extent = OPFS_EXTENT;
-		this.#writeHeader({ identity, size, extent: this.extent, uid, gen, complete: false, origin, from, created: Date.now() });
+		const cipher = this.#cipher ? Array.from(await this.#cipher.check()) : undefined;
+		this.#writeHeader({ identity, size, extent: this.extent, uid, gen, complete: false, origin, from, cipher, created: Date.now() });
 		for (const n of await this.dir.list()) if (n !== META) await this.dir.remove(n);
 		this.#present.clear();
 		this.#sizes.clear();
@@ -718,15 +819,15 @@ export class OpfsDisk implements BlockDevice {
 			if ((b + 1) * BLOCK > this.size) throw new Error(`${this.name}: block ${b} is past the end`);
 			if (isZeroBlock(v)) continue;
 			const x = Math.floor(b * BLOCK / this.extent), at = b * BLOCK - x * this.extent;
-			const data = this.#ready(x, true) ? v : v.slice();
-			const run = (f: OpfsSyncFile | null) => this.#put(f!, x, data, at);
+			const data = !this.#cipher && this.#ready(x, true) ? v : v.slice();
+			const run = (f: OpfsSyncFile | null) => this.#writeIn(f!, x, at, data);
 			const r = this.#serial(x, () => {
 				const f = this.#file(x, true);
 				return f instanceof Promise ? f.then(run) : run(f);
 			});
 			if (r instanceof Promise) waits.push(r);
 		}
-		await Promise.all(waits);
+		await join(waits);
 	}
 
 	/** Finish a format: every block durable, then the header says complete. */
@@ -777,11 +878,11 @@ export class OpfsDisk implements BlockDevice {
 			const span = Math.min(this.extent, this.size - x * this.extent);
 			if (span <= 0) continue;
 			await this.#serial(x, () => {
-				const run = (f: OpfsSyncFile | null) => {
+				const run = async (f: OpfsSyncFile | null) => {
 					if (!f) return;
-					const len = Math.min(span, f.getSize());
+					const len = Math.min(span, this.#cipher ? Math.floor(f.getSize() / RECORD) * BLOCK : f.getSize());
 					const buf = new Uint8Array(Math.ceil(len / BLOCK) * BLOCK);
-					readAll(f, buf.subarray(0, len), 0);
+					await this.#readIn(f, x, 0, buf.subarray(0, len));
 					const list: Uint8Array<ArrayBuffer>[] = [];
 					for (let p = 0; p < buf.length; p += BLOCK) {
 						const blk = buf.subarray(p, p + BLOCK);

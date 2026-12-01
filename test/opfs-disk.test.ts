@@ -10,10 +10,12 @@
 //   node --test test/opfs-disk.test.ts
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CowDisk, ZeroBase, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
+import { BlockHost, CowDisk, ZeroBase, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
+import { BLOCK_CIPHER_OVERHEAD, BlockCipher, DiskKeyError } from "../js/core/block-cipher.ts";
+import type { Kernel } from "../js/core/kernel.ts";
 import { decodeKwsparse, encodeKwsparse } from "../js/core/kwsparse.ts";
 import { DiskInUseError, OPFS_EXTENT, OpfsDisk, decodeHeader, encodeHeaderSlot, type OpfsDiskDir, type OpfsHeader, type OpfsSyncFile } from "../js/core/opfs-disk.ts";
-import { DATA_DISK_FENCE, fencedIdentity, importDataDisk, isFencedIdentity, openDataDisk } from "../js/web/disk.ts";
+import { DATA_DISK_FENCE, fencedIdentity, importDataDisk, isFencedIdentity, migrateDataDisk, openDataDisk } from "../js/web/disk.ts";
 
 const B = 4096;
 const E = OPFS_EXTENT;
@@ -497,9 +499,112 @@ test("the fence: a moved IndexedDB identity is one an older page's identity pars
 	assert.equal(/^(.*) size=(\d+) bs=(\d+)$/.test(f), false);
 });
 
-test("a key with the OPFS backend is refused: OpfsDisk does not encrypt", async () => {
-	const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
-	const template = new Uint8Array(0);
-	await assert.rejects(openDataDisk({ template, backend: "opfs", key, dir: new FakeDir() }), /not encrypted; a key needs backend "idb"/);
-	await assert.rejects(importDataDisk(template, { backend: "opfs", key, dir: new FakeDir() }), /not encrypted; a key needs backend "idb"/);
+const newKey = () => crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+const R = B + BLOCK_CIPHER_OVERHEAD;
+
+test("OPFS key check: a template is sealed, and wrong/missing/unexpected keys refuse open and import without a write", async () => {
+	const t = template(), dir = new FakeDir(), key = await newKey();
+	const opts = { backend: "opfs" as const, dir, template: t.bytes, ...quiet };
+	await assert.rejects(migrateDataDisk({ dir, key }), DiskKeyError, "migration must not silently drop a key");
+	const d = await openDataDisk({ ...opts, key });
+	const cipher = new BlockCipher(key, "kwdisk:kwdata-v1");
+	await cipher.verify(Uint8Array.from(d.header!.cipher!));
+	assert.equal(dir.files.get("e0")!.data.length, 4 * R);
+	const slot = dir.files.get("e2")!.data.subarray(5 * R, 6 * R);
+	assert.notDeepEqual(slot.subarray(0, B), fill(0xa5));
+	assert.deepEqual(await cipher.open(2 * E / B + 5, slot), fill(0xa5));
+	d.close();
+	const bytes = dir.files.get("meta")!.data.slice();
+	for (const badKey of [await newKey(), undefined]) {
+		await assert.rejects(openDataDisk({ ...opts, key: badKey }), { name: "DiskKeyError", message: /^disk key:/ });
+		await assert.rejects(importDataDisk(t.bytes, { ...opts, key: badKey }), DiskKeyError);
+		assert.deepEqual(dir.files.get("meta")!.data, bytes);
+	}
+	const again = await openDataDisk({ ...opts, key });
+	assert.equal(again.seeded, false);
+	assert.deepEqual(await rd(again, 2 * E + 5 * B, B), fill(0xa5));
+	again.close();
+	const plain = { ...opts, dir: new FakeDir() };
+	const p = await openDataDisk(plain);
+	assert.ok(!("cipher" in decodeHeader(plain.dir.files.get("meta")!.data)!));
+	assert.deepEqual(plain.dir.files.get("e0")!.data, Uint8Array.from([...fill(0xa0), ...fill(0xa1), ...fill(0), ...fill(0xa3)]));
+	p.close();
+	await assert.rejects(openDataDisk({ ...plain, key }), DiskKeyError);
+	await assert.rejects(importDataDisk(t.bytes, { ...plain, key }), DiskKeyError);
+});
+
+test("encrypted slots: ordered read-modify-write across extents, snapshot of guest buffers, flush then reopen", async () => {
+	const dir = new FakeDir(), opts = { backend: "opfs" as const, dir, template: template().bytes, key: await newKey(), ...quiet };
+	const d = await openDataDisk(opts);
+	const data = fill(4, 2 * B);
+	const w1 = d.write(E - B, [data]);
+	data.fill(6);
+	const w2 = d.write(E - B / 2, [fill(7, B / 2 + 512), fill(8, 512)]);
+	const out = new Uint8Array(2 * B);
+	const r = d.read(E - B, [out]);
+	const f = d.flush();
+	assert.ok(w1 instanceof Promise && w2 instanceof Promise && f instanceof Promise);
+	await f;
+	await Promise.all([w1, w2, r]);
+	const want = fill(4, 2 * B);
+	want.fill(7, B / 2, B + 512);
+	want.fill(8, B + 512, B + 1024);
+	assert.deepEqual(out, want);
+	assert.equal(dir.files.get("e0")!.durable.length, 2048 * R, "2,048 slots in a full extent");
+	dir.crash();
+	const again = await openDataDisk(opts);
+	assert.deepEqual(await rd(again, E - B, 2 * B), want);
+	again.close();
+});
+
+test("encrypted import/export: sparse slots, discard and writeZeroes preserve partial edge blocks", async () => {
+	const t = template(), dir = new FakeDir(), key = await newKey();
+	const opts = { backend: "opfs" as const, dir, template: t.bytes, key, ...quiet };
+	await importDataDisk(t.bytes, opts);
+	const d = await openDataDisk(opts);
+	assert.equal(d.header!.origin, "imported");
+	assert.deepEqual(await rd(d, E, B), fill(0), "missing extent");
+	assert.deepEqual(await rd(d, 2 * B, B), fill(0), "zero slot");
+	await d.write(2 * B, [fill(0)]);
+	assert.notDeepEqual(dir.files.get("e0")!.data.subarray(2 * R, 3 * R), fill(0, R), "a regular write seals even zero plaintext");
+	assert.deepEqual(await rd(d, 2 * B, B), fill(0));
+	await d.writeZeroes(B / 2, 3 * B);
+	const raw = dir.files.get("e0")!.data;
+	assert.deepEqual(raw.subarray(R, 3 * R), fill(0, 2 * R), "whole slots left as raw zeros");
+	assert.deepEqual(await rd(d, 0, B), fill(0xa0).fill(0, B / 2));
+	assert.deepEqual(await rd(d, 3 * B, B), fill(0xa3).fill(0, 0, B / 2));
+	await d.discard(3 * B, 4 * B);
+	assert.deepEqual(raw.subarray(3 * R), fill(0, R));
+	assert.equal(dir.files.get("e0")!.data.length, 4 * R, "zeroes didn't extend the file");
+	const { parts } = await d.exportParts();
+	const img = decodeKwsparse(new Uint8Array(await new Blob(parts).arrayBuffer()));
+	assert.deepEqual(img.indices, [0, 2 * E / B + 5]);
+	assert.deepEqual(img.block(0), fill(0xa0).fill(0, B / 2));
+	assert.deepEqual(img.block(1), fill(0xa5));
+	d.close();
+});
+
+test("a short slot stays a hole on extension, but a torn full slot is EIO (also on partial write)", async () => {
+	const dir = new FakeDir(), opts = { backend: "opfs" as const, dir, template: template().bytes, key: await newKey(), ...quiet };
+	(await openDataDisk(opts)).close();
+	const extent = dir.files.get("e0")!;
+	extent.data = extent.data.slice(0, R + 6);
+	const d = await openDataDisk(opts);
+	assert.deepEqual(await rd(d, B, B), fill(0));
+	await d.write(2 * B, [fill(1)]);
+	assert.deepEqual(await rd(d, B, B), fill(0), "extending past a short slot must not turn it into a corrupt slot");
+	extent.data[66]! ^= 1;
+	await assert.rejects(rd(d, 0, B), DiskKeyError);
+	await assert.rejects(Promise.resolve(d.write(512, [fill(5, 512)])), DiskKeyError);
+	// Submit a real kwblk read; a rejected device promise must complete it with -EIO.
+	const mem = new Uint8Array(2 * B), dv = new DataView(mem.buffer);
+	dv.setBigUint64(16, BigInt(B), true); // bytes
+	dv.setUint32(24, 1, true); // nr_segs
+	dv.setBigUint64(32, BigInt(B), true); // destination
+	dv.setBigUint64(40, BigInt(B), true);
+	const host = new BlockHost({ u8: () => mem, dv: () => dv, ...quiet } as unknown as Kernel, [d]);
+	assert.equal(host.submit(0n), 1);
+	while (host.inflight) await tick();
+	assert.equal(dv.getInt32(28, true), -5);
+	d.close();
 });
