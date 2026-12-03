@@ -42,6 +42,7 @@ pub fn build(b: *std.Build) void {
     const jit = b.option(bool, "kwemu-jit", "kwemu: wasm JIT tier, needs the unkernel.kw_host_jit_* host imports (default: false)") orelse false;
     const jit_threshold = b.option(u32, "kwemu-jit-threshold", "kwemu: retired instructions in a block before it is compiled (default: 131072)") orelse 1 << 17;
     const jit_grow = b.option(u32, "kwemu-jit-grow", "kwemu: exits from a region towards a compiled block before it joins the region (default: 32768 per KiB of the region's module; 0 = never)") orelse 32768;
+    const jit_chain_grow_shift = b.option(u32, "kwemu-jit-chain-grow-shift", "kwemu: exits that stay in compiled code count 2^-N towards region growth (default 0)") orelse 0;
     // wasm atomics in the wasm64 objects, so that a kernel linked with
     // --shared-memory (wasm-ld refuses objects without atomics and bulk
     // memory) can include kwemu. With them (core.smp) exclusives and LSE atomics
@@ -56,8 +57,8 @@ pub fn build(b: *std.Build) void {
     // in `zig build test`, and the first seed.
     const a64_fuzz = b.option(u32, "kwemu-a64-fuzz", "kwemu: programs in the A64 tier-vs-reference block fuzz of zig build test (default: 0 = 300)") orelse 0;
     const a64_fuzz_seed = b.option(u64, "kwemu-a64-fuzz-seed", "kwemu: first seed of the A64 block fuzz (default: 1)") orelse 1;
-    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, a64_ref, a64_fuzz, a64_fuzz_seed);
-    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, a64_ref, a64_fuzz, a64_fuzz_seed);
+    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, jit_chain_grow_shift, a64_ref, a64_fuzz, a64_fuzz_seed);
+    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, jit_chain_grow_shift, a64_ref, a64_fuzz, a64_fuzz_seed);
     const wasm64 = b.resolveTargetQuery(.{
         .cpu_arch = .wasm64,
         .os_tag = .freestanding,
@@ -208,14 +209,49 @@ pub fn build(b: *std.Build) void {
     unit_a64_wasm_nosimd.addArgs(&.{ "--name", "a64-nosimd" });
     unit_a64_wasm_nosimd.setEnvironmentVariable("KWEMU_JIT_SIMD", "0");
     unit_a64_wasm_nosimd.has_side_effects = true;
+    // And with SIMD but no fused multiply-adds (jitcore.zig cap_fma; Safari,
+    // or an x86-64 without FMA3): the FMA paths that need no relaxed SIMD.
+    const unit_a64_wasm_nofma = b.addSystemCommand(&.{"node"});
+    unit_a64_wasm_nofma.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+    unit_a64_wasm_nofma.addFileArg(unit_a64_wasm.getEmittedBin());
+    unit_a64_wasm_nofma.addArgs(&.{ "--name", "a64-nofma" });
+    unit_a64_wasm_nofma.setEnvironmentVariable("KWEMU_JIT_FMA", "0");
+    unit_a64_wasm_nofma.has_side_effects = true;
+    // Again with regions in module format v2 and chaining between modules
+    // (jitcore.zig cap_v2, cap_chain), with tail calls and, for v2, without.
+    const unit_a64_wasm_v2 = b.addSystemCommand(&.{"node"});
+    unit_a64_wasm_v2.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+    unit_a64_wasm_v2.addFileArg(unit_a64_wasm.getEmittedBin());
+    unit_a64_wasm_v2.addArgs(&.{ "--name", "a64-v2" });
+    unit_a64_wasm_v2.setEnvironmentVariable("KWEMU_JIT_V2", "1");
+    unit_a64_wasm_v2.setEnvironmentVariable("KWEMU_JIT_CHAIN", "1");
+    unit_a64_wasm_v2.has_side_effects = true;
+    const unit_a64_wasm_v2nt = b.addSystemCommand(&.{"node"});
+    unit_a64_wasm_v2nt.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+    unit_a64_wasm_v2nt.addFileArg(unit_a64_wasm.getEmittedBin());
+    unit_a64_wasm_v2nt.addArgs(&.{ "--name", "a64-v2-notail" });
+    unit_a64_wasm_v2nt.setEnvironmentVariable("KWEMU_JIT_V2", "1");
+    unit_a64_wasm_v2nt.setEnvironmentVariable("KWEMU_JIT_TAIL", "0");
+    unit_a64_wasm_v2nt.has_side_effects = true;
+    // And as jit.ts runs it by default: one-function regions with chaining.
+    const unit_a64_wasm_chain = b.addSystemCommand(&.{"node"});
+    unit_a64_wasm_chain.addFileArg(b.path("test/kwemu-unit-wasm.mjs"));
+    unit_a64_wasm_chain.addFileArg(unit_a64_wasm.getEmittedBin());
+    unit_a64_wasm_chain.addArgs(&.{ "--name", "a64-chain" });
+    unit_a64_wasm_chain.setEnvironmentVariable("KWEMU_JIT_CHAIN", "1");
+    unit_a64_wasm_chain.has_side_effects = true;
     const test_step = b.step("test", "Run the A64 unit tests (native, and wasm64 with the JIT) and the A64 guests (native, wasm64, wasm64 with the JIT) against qemu-aarch64");
     test_step.dependOn(&b.addRunArtifact(unit_a64).step);
     test_step.dependOn(&unit_a64_wasm_run.step);
     test_step.dependOn(&unit_a64_wasm_nosimd.step);
+    test_step.dependOn(&unit_a64_wasm_nofma.step);
+    test_step.dependOn(&unit_a64_wasm_v2.step);
+    test_step.dependOn(&unit_a64_wasm_v2nt.step);
+    test_step.dependOn(&unit_a64_wasm_chain.step);
     test_step.dependOn(&a64_e2e.step);
 }
 
-fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64) *std.Build.Module {
+fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, jit_chain_grow_shift: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64) *std.Build.Module {
     const o = b.addOptions();
     o.addOption(bool, "a64_ref", a64_ref);
     o.addOption(u32, "a64_fuzz", a64_fuzz);
@@ -224,6 +260,7 @@ fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow
     o.addOption(bool, "jit", jit);
     o.addOption(u32, "jit_threshold", jit_threshold);
     o.addOption(u32, "jit_grow", jit_grow);
+    o.addOption(u32, "jit_chain_grow_shift", jit_chain_grow_shift);
     return o.createModule();
 }
 

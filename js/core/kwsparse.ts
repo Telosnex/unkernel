@@ -34,7 +34,7 @@ export interface KwsparseImage {
 export function isZeroBlock(b: Uint8Array): boolean {
 	// Compare 4 bytes at a time when aligned (the common case).
 	if ((b.byteOffset & 3) === 0 && (b.length & 3) === 0) {
-		const w = new Uint32Array(b.buffer, b.byteOffset, b.length >> 2);
+		const w = new Uint32Array(b.buffer, b.byteOffset, b.length / 4);
 		for (let i = 0; i < w.length; i++) if (w[i]) return false;
 		return true;
 	}
@@ -44,6 +44,7 @@ export function isZeroBlock(b: Uint8Array): boolean {
 
 /** The header of a kwsparse image holding the given block indices (ascending). */
 export function kwsparseHeader(size: number, blockSize: number, indices: readonly number[]): Uint8Array {
+	checkGeometry(size, blockSize);
 	const out = new Uint8Array(HEADER + 8 * indices.length);
 	const dv = new DataView(out.buffer);
 	for (let i = 0; i < 8; i++) out[i] = KWSPARSE_MAGIC.charCodeAt(i);
@@ -58,6 +59,12 @@ export function kwsparseHeader(size: number, blockSize: number, indices: readonl
 		dv.setBigUint64(HEADER + 8 * i, BigInt(b), true);
 	});
 	return out;
+}
+
+function checkGeometry(size: number, blockSize: number): void {
+	if (!Number.isSafeInteger(size) || size < 0) throw new Error(`kwsparse: bad image size ${size}`);
+	if (!Number.isInteger(blockSize) || blockSize < 512 || blockSize > 0xffffffff || blockSize & (blockSize - 1))
+		throw new Error(`kwsparse: bad block size ${blockSize}`);
 }
 
 /**
@@ -90,7 +97,7 @@ export function decodeKwsparse(bytes: Uint8Array | ArrayBuffer): KwsparseImage {
 	const size = Number(dv.getBigUint64(8, true));
 	const blockSize = dv.getUint32(16, true);
 	const n = dv.getUint32(20, true);
-	if (!blockSize || blockSize & (blockSize - 1) || blockSize < 512) throw new Error(`kwsparse: bad block size ${blockSize}`);
+	checkGeometry(size, blockSize);
 	const dataAt = HEADER + 8 * n;
 	if (u8.length !== dataAt + n * blockSize)
 		throw new Error(`kwsparse: ${u8.length} bytes, expected ${dataAt + n * blockSize} for ${n} blocks`);

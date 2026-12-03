@@ -161,7 +161,7 @@ export type ToWorker =
 	| { t: "resize"; cols: number; rows: number }
 	| { t: "sync"; id: number; timeout?: number }
 	| { t: "stop"; code?: number; reason?: string }
-	/** The owner's AbortSignal fired: abort the downloads, or stop the kernel once booted. */
+	/** The owner's AbortSignal fired during the boot: abort it (no effect once booted). */
 	| { t: "abort" }
 	/**
 	 * An operation on disk `index` (built order), answered by "disk-result":

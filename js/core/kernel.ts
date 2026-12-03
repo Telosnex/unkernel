@@ -34,7 +34,7 @@
 
 import { BlockHost, type BlockDevice, type DiskSnapshotState } from "./block.ts";
 import { ConsoleRing, ConsoleRingReader, newConsoleRing, type ConsoleFull } from "./console-ring.ts";
-import { ConsoleOrder, type CpuEndpoint, type CpuInit, type CpuMessage } from "./cpu.ts";
+import { ConsoleOrder, MAX_CPUS, type CpuBlocker, type CpuEndpoint, type CpuInit, type CpuLimit, type CpuLimitReason, type CpuMessage } from "./cpu.ts";
 import { DisplayHost, type DisplayMode, type DisplayOption } from "./display.ts";
 import { InputHost, type InputState } from "./input.ts";
 import { Profiler, profileOff, type ProfileOptions, type SamplerHandle, type SamplerInit } from "./profile.ts";
@@ -46,10 +46,11 @@ import { IRQ_SERIAL, SerialDevice, type SerialDown } from "./serial.ts";
 import { BluetoothDevice, IRQ_BT, type BtDown } from "./bluetooth.ts";
 import { IRQ_USB, UsbDevice } from "./usb.ts";
 import { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, awakeTimeout, copySnapshotMemory, restoreSnapshotMemory, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDiskMismatch, type DeviceSnapshots, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
+import { SMP_PATCH_SECTION } from "./kpatch.ts";
 import { VirtioHost } from "./virtio.ts";
 import { VirtioGpu, type GpuBackend } from "./virtio-gpu.ts";
 import { VsockDevice } from "./vsock.ts";
-import { STACK_DROPPED, WasiHost, dropStack, never, stackDropped } from "./wasi.ts";
+import { STACK_DROPPED, WasiHost, dropStack, stackDropped } from "./wasi.ts";
 import { errorText } from "./output.ts";
 
 const IRQ_CONSOLE = 1;
@@ -249,15 +250,15 @@ export interface KernelConfig {
 	restore?: KernelSnapshot;
 	/**
 	 * CPUs to offer an SMP kernel (CONFIG_SMP), each one more instance of
-	 * the module in its own thread (spawnCpu). Default 1. A UP kernel
-	 * ignores it (with a log line). Each CPU's kwemu has its own JIT
-	 * tier (jit applies to all).
+	 * the module in its own thread (spawnCpu). Default 1, at most MAX_CPUS.
+	 * A UP kernel ignores it (with a log line; Kernel.cpuLimit says so).
+	 * Each CPU's kwemu has its own JIT tier (jit applies to all).
 	 */
 	cpus?: number;
 	/** Start a secondary CPU's thread (Platform.spawnCpu); without it an SMP kernel gets one CPU. */
 	spawnCpu?: (init: CpuInit) => CpuEndpoint;
 	/** Why spawnCpu cannot work on this thread (Platform.whyNoCpus), checked once; a reason gives an SMP kernel one CPU. */
-	whyNoCpus?: () => string | undefined;
+	whyNoCpus?: () => CpuBlocker | undefined;
 	/**
 	 * With more than one CPU: the console ring (console-ring.ts) another
 	 * thread reads (worker mode's owner), so `write` is not called for
@@ -443,8 +444,14 @@ export class Kernel {
 	wallClock: () => number = () => Date.now();
 	/** Called with each snapshot at its consistent point, before commit or resolve: adds the host's own state (KernelInstance: `ttys`). */
 	onSnapshot: ((snap: KernelSnapshot) => void) | undefined;
-	/** CPUs offered to the kernel (1 unless an SMP kernel and KernelConfig.cpus > 1). */
+	/**
+	 * The CPUs the kernel runs on, which wasm_cpu_count offers it:
+	 * KernelConfig.cpus up to MAX_CPUS for an SMP kernel on a thread that
+	 * starts CPU threads, else 1.
+	 */
 	cpus = 1;
+	/** Set when `cpus` is fewer than KernelConfig.cpus: how many were asked for, and why. */
+	cpuLimit: CpuLimit | undefined;
 	/** The other CPUs' threads, once started. */
 	secondaries: CpuEndpoint[] = [];
 	/** Their JIT hosts' counters (CpuInit.jitMirror), in the order they started. */
@@ -480,6 +487,10 @@ export class Kernel {
 			this.conRing?.close();
 			this.profiler?.stop();
 			this.result = res;
+			// Unwind every parked task's stack (nothing of the kernel runs): V8 keeps a
+			// suspended stack as a garbage-collection root, and with it this Kernel and its memory.
+			for (const task of [...this.resumers.keys()]) dropStack(this.resumers, task);
+			this.wake(); // an idle wait (poll_oneoff) unwinds too
 			// A snapshot asked for that never reached its consistent point.
 			const w = this.snapshotWaiter;
 			this.snapshotWaiter = null;
@@ -495,13 +506,28 @@ export class Kernel {
 		this.block = new BlockHost(this, opts.disks ?? []);
 		const smp = WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_cpu_start");
 		const cpus = Math.max(1, Math.floor(opts.cpus ?? 1));
-		if (cpus > 1 && !smp) this.log(`[host] this kernel is not SMP: ${cpus} CPUs asked, it runs on one`);
-		else if (cpus > 1 && !opts.spawnCpu) this.log("[host] this platform cannot start CPU threads: the SMP kernel runs on one CPU");
-		else if (smp) {
+		let limit: CpuLimitReason | undefined;
+		if (cpus > 1 && !smp) {
+			// A bundle's UP kernel whose SMP patch was not applied (a Module given as it is), or no SMP kernel at all.
+			const patched = WebAssembly.Module.customSections(opts.module, SMP_PATCH_SECTION).length > 0;
+			limit = patched ? "module-not-smp" : "kernel-not-smp";
+			this.log(`[host] this kernel is not SMP: ${cpus} CPUs asked, it runs on one` +
+				(patched ? " (its bundle carries the SMP kernel: compile it with loadKernelModule(source, { smp: true }))" : ""));
+		} else if (cpus > 1 && !opts.spawnCpu) {
+			limit = "unsupported";
+			this.log("[host] this platform cannot start CPU threads: the SMP kernel runs on one CPU");
+		} else if (smp) {
 			const why = cpus > 1 ? opts.whyNoCpus?.() : undefined;
-			if (why) this.log(`[host] cannot start CPU threads here (${why}): the SMP kernel runs on one CPU`);
-			else this.cpus = cpus;
+			if (why) {
+				limit = why.reason;
+				this.log(`[host] cannot start CPU threads here (${why.message}): the SMP kernel runs on one CPU`);
+			} else if (cpus > MAX_CPUS) {
+				limit = "max";
+				this.cpus = MAX_CPUS;
+				this.log(`[host] ${cpus} CPUs asked: the SMP kernel runs on at most ${MAX_CPUS}`);
+			} else this.cpus = cpus;
 		}
+		if (limit) this.cpuLimit = { requested: cpus, reason: limit };
 		if (this.cpus > 1) this.initConsoleRing();
 		// Memory and its type are read at call time: boot() may retry with
 		// the other memory type. Another CPU's host has a JitHost of its own
@@ -804,14 +830,14 @@ export class Kernel {
 
 	/**
 	 * Stop the kernel for good. The exit is recorded at once (exited
-	 * settles with it); the kernel itself parks at its next suspension
+	 * settles with it); the kernel itself ends at its next suspension
 	 * point (an idle wait, a periodic yield or a task switch, at most about
-	 * 20 ms of guest work away) and never runs again. There is no clean
+	 * 20 ms of guest work away), where its stack unwinds, and never runs
+	 * again. There is no clean
 	 * shutdown: the guest is not told, so unflushed disk writes are lost.
 	 */
 	stop(res: Partial<ExitResult> = {}): void {
 		this.exit({ code: res.code ?? 0, reason: res.reason ?? "stopped by the host", kind: res.kind ?? "stopped", error: res.error });
-		this.wake(); // an idle wait sees the exit and stays parked
 	}
 
 	/** Feed console input (bytes or string). */
@@ -1032,7 +1058,7 @@ export class Kernel {
 			this.onSnapshot?.(snap);
 		} catch {}
 		if (w.commit) return this.holdForCommit(w, snap, sealed.map((s) => s.done));
-		// The kernel parks for good at its next suspension point, before any task runs.
+		// The kernel ends at its next suspension point, before any task runs.
 		if (w.stop) this.stop({ reason: "stopped after a snapshot" });
 		Promise.all(sealed.map((s) => s.done)).then(() => w.resolve(snap),
 			(e) => w.reject(new Error(`snapshot: saving a disk failed: ${(e as Error)?.message ?? e}`)));
@@ -1042,9 +1068,10 @@ export class Kernel {
 	/**
 	 * snapshot({ commit }) at the consistent point: wait (the import's
 	 * promise) for the disks to become durable and then for the commit.
-	 * Committed: stop here for good (the promise never settles, so nothing
-	 * runs after the copy, and on SMP the held CPUs stay held until their
-	 * threads end), or with `hold` wait on for its decision and stop or go
+	 * Committed: stop here for good (the promise rejects with STACK_DROPPED,
+	 * which unwinds the stack, so nothing runs after the copy, and on SMP the
+	 * held CPUs stay held until their threads end), or with `hold` wait on
+	 * for its decision and stop or go
 	 * on then. Not committed (it rejected, timed out, or a disk failed):
 	 * answer 0, and the kernel resumes every task as after a snapshot without
 	 * stop. Host events meanwhile (frames, input, vsock packets, sync
@@ -1099,7 +1126,7 @@ export class Kernel {
 		this.heldDurable = null;
 		this.stop({ reason: "stopped after a snapshot" });
 		w.resolve(snap);
-		return never();
+		return stackDropped();
 	}
 
 	/**
@@ -1153,7 +1180,7 @@ export class Kernel {
 			// (JSPI) Park prev, run next. Resolves with the task that later
 			// switches back to prev.
 			wasm_switch_to: new WebAssembly.Suspending((prev: bigint, next: bigint, isNew: unknown, prevDead: unknown) => {
-				if (k.result) return never(); // exited or stopped: park for good
+				if (k.result) return stackDropped(); // exited or stopped: unwind, never run again
 				k.stats.switches++;
 				const parked = prevDead
 					? stackDropped()

@@ -67,16 +67,23 @@ and rejected designs are in kwemu.md.
   instruction word (`kwemu.countGenWord`, `JitStats.gen_words`: 256
   entries of key = word with Rd and Rn cleared, executions, calls from
   compiled code; `KwemuStats.words` from word 501 on; disassemble the
-  keys with llvm-mc).
+  keys with llvm-mc). `kwemu.Gx` (in JitStats.hb from 100): stores that
+  took the code-page path and those that hit a marked chunk, mark
+  evictions, exec-TLB entries retired by them, marked pages and full mark
+  sets per nursery reset; block-table replacement (`jc.victim`): counting
+  blocks replaced while the other way was compiled and the progress they
+  lost, both ways compiled, the progress halving took; and the
+  instructions of blocks counting down by log2 of their progress, with
+  the blocks crossing 2^15 and 2^16 (`tier.countdownHist`).
+  `test/work-bench.mjs --detail` prints most of them.
 - **Counter traps**: all counters run from boot. `gen_words` fills up
   during the boot, so in a later window about half of the generic ops land
   in the last entry (its key stays 0); the class totals (`tier.genClass`)
   are complete. `Ar.heat_kept` re-adds a block's whole progress at every
   re-decode, so it is a running stock, not a flow: do not compare it with
-  `Ax.lost_drop`. Two losses of progress are not counted: `victim()`
-  halving the surviving way's progress on a conflict eviction, and
-  `jc.evict` resetting a compiled block to the full threshold
-  (`Ar.ten_evicted_compiled` counts those blocks, not what they lose).
+  `Ax.lost_drop`. `jc.evict` resetting a compiled block to the full
+  threshold is not counted (`Ar.ten_evicted_compiled` counts those blocks,
+  not what they lose); `victim()`'s halving is (`kwemu.Gx`, below).
 - **One guest command**: with the SDK, take `vm.stats().kwemu` (and
   `stats().jit` for compile time and bytes) before and after
   `vm.exec(...)` on a stats bundle, and subtract word by word. Host time
@@ -424,8 +431,9 @@ Node, Bun and Claude Code (Where the time goes), in this order:
 
 Smaller: tier op kinds for LDAR/STLR and LSE (generic ops are 0.1-1.6% of
 these programs' instructions). Not worth revisiting: the compile
-threshold and heat policy, the block-table size, the interpreter's
-dispatch and op density (Rejected designs).
+threshold on a fast-compiling host (it follows the host's compile cost:
+kwemu.md, When) and the heat policy, the block-table size, the
+interpreter's dispatch and op density (Rejected designs).
 
 Apk and shell rows:
 

@@ -686,6 +686,9 @@ async function snapshotCheck() {
 	} finally {
 		await vm2.stop();
 	}
+	// That program's worker was idle (kept for the next one); the machine's stop ends it, without close().
+	await until(() => wasi.stats.workers === 0, 2000, "the resumed machine's idle worker to end at its stop");
+	console.log(`ok   stopping the resumed machine ended its idle worker (stats ${JSON.stringify(wasi.stats)})`);
 }
 console.log(failed ? `${failed} failure(s)` : "all passed");
 process.exit(failed ? 1 : 0);

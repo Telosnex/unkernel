@@ -132,7 +132,7 @@ export interface WasiExecServer {
 	/** Requests go through a SharedArrayBuffer (WasiExecOptions.sharedMemory), not messages. */
 	readonly shared: boolean;
 	readonly stats: WasiExecStats;
-	/** Stop listening and end the idle workers (running programs go on). */
+	/** Stop listening and end the idle workers (running programs go on). The kernel's exit does it too. */
 	close(): void;
 }
 
@@ -220,15 +220,14 @@ export function serveWasiProgramsWith(vsock: Vsock, opts: WasiExecOptions & Wasi
 	const listener: VsockListener = vsock.listen(port, (conn) => {
 		void accept(conn, ctx).catch((e) => log(`[wasi] ${errorText(e)}`));
 	});
-	return {
-		port,
-		shared,
-		stats,
-		close: () => {
-			listener.close();
-			pool.close();
-		},
+	const close = () => {
+		listener.close();
+		pool.close();
 	};
+	// With a handler, accept() resolves only with null: once the listener is closed or the kernel
+	// exited. Then end the idle workers, so that a stopped machine leaves no thread behind.
+	void listener.accept().then(close);
+	return { port, shared, stats, close };
 }
 
 interface RunContext {

@@ -18,6 +18,7 @@
 // URLs below stay relative to dist/node.mjs.
 
 import { createKernelOn, type CreateKernelOptions, type KernelHandle, type KernelInstance, type WorkerOption } from "./core/instance.ts";
+import { loadBytes as coreLoadBytes, loadKernelModule as coreLoadKernelModule, type BytesSource, type KernelSource, type LoadOptions } from "./core/load.ts";
 import type { WorkerKernel } from "./core/worker-host.ts";
 import { distroFetcher, type FetchDistroOptions } from "./node/distro-fetch.ts";
 import { nodePlatform } from "./node/platform.ts";
@@ -40,6 +41,22 @@ export { directBackend } from "./node/net.ts";
 export const bundledKernelUrl: URL = new URL("./unkernel.wasm", import.meta.url);
 
 const platform = nodePlatform(bundledKernelUrl);
+
+/**
+ * Compile a kernel from any KernelSource, as createKernel() does: file
+ * paths and file: URLs (such as bundledKernelUrl) are read from disk,
+ * other URLs fetched. The Module can be passed to any number of
+ * createKernel({ kernel }) calls; `smp: true` gives the SMP kernel (for
+ * `cpus` > 1) from a bundle that carries its patch.
+ */
+export function loadKernelModule(src: KernelSource, opts: LoadOptions = {}): Promise<WebAssembly.Module> {
+	return coreLoadKernelModule(src, { readFile: platform.readFile, ...opts });
+}
+
+/** Bytes of an initramfs (or any file) from any BytesSource; file paths and file: URLs are read from disk. */
+export function loadBytes(src: BytesSource, opts: LoadOptions = {}): Promise<Uint8Array> {
+	return coreLoadBytes(src, { readFile: platform.readFile, ...opts });
+}
 
 /**
  * The distro `name` ("alpine", "debian": the names in the release's

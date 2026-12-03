@@ -60,7 +60,7 @@ const SECTIONS: SectionDef[] = [
 	{ id: "serial", name: "Serial ports", icon: <PlugIcon />, desc: "This browser's serial devices as the guest's /dev/ttyACM ports. Applied at once." },
 	{ id: "bluetooth", name: "Bluetooth", icon: <BluetoothIcon />, desc: "The guest's Bluetooth adapter, and the devices it can find. Applied at once." },
 	{ id: "usb", name: "USB devices", icon: <UsbIcon />, desc: "This browser's USB devices on the guest's USB ports. Applied at once." },
-	{ id: "desktop", name: "Desktop", icon: <WallpaperIcon size={14} />, desc: "The theme, the wallpaper and the console after boot. Applied at once." },
+	{ id: "desktop", name: "Desktop", icon: <WallpaperIcon size={14} />, desc: "The desktop, the theme and the wallpaper. Applied at once." },
 	{ id: "session", name: "Session", icon: <PauseIcon size={14} />, desc: "Saving the running system when the tab is hidden or closed." },
 	{ id: "keys", name: "Keyboard", icon: <KeysIcon />, desc: <>Shortcuts work anywhere: {PREFIX}, then a key.</> },
 	{ id: "about", name: "About", icon: <Triangle size={12} /> },

@@ -285,10 +285,12 @@ pub const S = struct {
     pub const i64x2_shl = 0xcb;
     pub const i64x2_shr_u = 0xcd;
     pub const i64x2_add = 0xce;
+    pub const i64x2_sub = 0xd1;
     pub const i64x2_eq = 0xd6;
     pub const i64x2_ne = 0xd7;
     pub const i64x2_lt_s = 0xd8;
     pub const i64x2_gt_s = 0xd9;
+    pub const i64x2_ge_s = 0xdb;
     pub const f32x4_abs = 0xe0;
     pub const f32x4_neg = 0xe1;
     pub const f32x4_sqrt = 0xe3;
@@ -311,6 +313,11 @@ pub const S = struct {
     pub const i32x4_trunc_sat_f32x4_u = 0xf9;
     pub const f32x4_convert_i32x4_s = 0xfa;
     pub const f32x4_convert_i32x4_u = 0xfb;
+    // relaxed SIMD (jitcore.zig cap_fma: only where the host found them fused)
+    pub const f32x4_relaxed_madd = 0x105;
+    pub const f32x4_relaxed_nmadd = 0x106;
+    pub const f64x2_relaxed_madd = 0x107;
+    pub const f64x2_relaxed_nmadd = 0x108;
 };
 
 /// Use bit of an X/SP slot (0..31); none for XZR (slot 32) and other slots.

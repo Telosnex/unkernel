@@ -72,11 +72,13 @@ image is an erofs or ext4 file system labelled kwroot, attached read-only as
 source checkout, vendor/build/distro/NAME.erofs (or NAME.ext4 when there is no
 .erofs or the kernel has no erofs; kernel/build.sh distro NAME builds them);
 in an installed package it is downloaded on first use from the GitHub release
-of the package's version (checked against its distros.json) and kept in
-~/.cache/unkernel ($XDG_CACHE_HOME/unkernel; UNKERNEL_CACHE_DIR overrides it,
-UNKERNEL_RELEASE_URL the release). With --initrd, --append or --disk there is
-no default distro (add --distro to have one), and --restore uses the image the
-snapshot names.
+of the package's version (checked against its distros.json), kept in
+~/.cache/unkernel ($XDG_CACHE_HOME/unkernel; a directory under the temporary
+directory when that cannot be written; UNKERNEL_CACHE_DIR overrides it) and
+used from there without the network (UNKERNEL_RELEASE_URL replaces the
+release; its distros.json is read on each run). With --initrd, --append or
+--disk there is no default distro (add --distro to have one), and --restore
+uses the image the snapshot names.
 
 The distro images' console and the SDK's sessions run as the user "user" (uid
 1000, home /home/user), who has sudo without a password; --user NAME makes the

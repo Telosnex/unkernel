@@ -346,8 +346,9 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
             }
             if (go == .compiled) {
                 const jl = @min(left, jc.max_jl);
-                xs = jc.slotIndex(blk);
                 const ret = jc.enter(cpu, blk, x, jl);
+                // The module that returned (with chaining, maybe not blk's).
+                xs = jc.lastSlot(cpu);
                 left = left - jl + (ret >> 8);
                 // A region charges every further member in full before it
                 // runs (like blk above); `code` refers to the last one.
@@ -386,6 +387,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         const passes = cap - r.left;
         left -= passes;
         if (jc.enabled and passes != 0) jc.loopDone(blk, passes);
+        if (kwemu.stats_on and jc.enabled) countdownHist(cpu, blk, passes);
         if (r.next == .done or r.next == .side) {
             if (r.next == .side) {
                 // Side exit after k + 1 instructions: refund the rest.
@@ -424,6 +426,24 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         }
         if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .decoded, blk.pc);
         _ = epochCheck(cpu);
+    }
+}
+
+/// -Dkwemu-stats: a pass of b (and `passes` further self-loop instructions)
+/// ran interpreted while b counts down: its instructions by the progress
+/// b has made (kwemu.Gx.cd_hist + log2 of it), and the blocks whose
+/// progress crosses 2^15 and 2^16 (what lower thresholds would compile,
+/// before regions batch them).
+fn countdownHist(cpu: *Cpu, b: *const Block, passes: u64) void {
+    const s = b.jx.st;
+    if (s == jc.never or s >= jc.compiled) return;
+    const th = cpu.priv.jit.threshold;
+    const after: u64 = th -| s;
+    const before: u64 = after -| (b.ninsn + passes);
+    const i: usize = @min(kwemu.Gx.cd_n - 1, std.math.log2_int(u64, after | 1));
+    kwemu.gx(cpu, kwemu.Gx.cd_hist + i, b.ninsn + passes);
+    inline for (.{ 15, 16 }, .{ kwemu.Gx.cross15, kwemu.Gx.cross16 }) |l, g| {
+        if (before < 1 << l and after >= 1 << l) kwemu.gx(cpu, g, 1);
     }
 }
 

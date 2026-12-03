@@ -196,12 +196,21 @@ countdowns and compiled code across resets:
   ring).
 
 **Marking decoded code.** Every decode marks its 64-byte chunks in the
-code-page filter (`markCode`). The write TLB (1024 entries) is scanned
-only when a filter slot changes state: when a page becomes marked, when a
-slot becomes wild (two pages share it: it then marks every page hashing
-to it), or gets bits again after stores cleared them all; later fills see
-the slot as marked. Scanning on every mark was 12% of npm's busy host
-time (node's code spans far more pages than the filter's 4096 slots).
+page's mark (`markCode`; kwemu.md, Coherence). The write TLB (1024
+entries) is scanned only when a page gets its first marked chunk (or gets
+bits again after stores cleared them all); later fills look the page up.
+Scanning on every mark was 12% of npm's busy host time. Marks are exact
+per page, 4096 in sets of 8 ways; a page that finds its set full evicts
+another page's mark and retires that page's generations (its blocks
+revalidate and mark again before they run). The filter it replaced
+(2026-12-01) had 4096 direct-mapped slots, and a slot two pages shared
+was wild: it flagged the stores of every page hashing to it, and a store
+into one of its chunks retired every exec-TLB generation. In a stats
+build (`kwemu.Gx`) 99.5% of the code-store hits of `claude --help` were
+such wild hits, about 180K per run of Firefox's page load (`ff-page`),
+each followed by revalidations of every block run next; exact marks cut
+revalidations by 45-90% on node, Python, Perl and gcc rows and evict a
+mark 0-11 times per command.
 
 ## Invariants (the tests check them)
 
@@ -217,8 +226,8 @@ time (node's code spans far more pages than the filter's 4096 slots).
 ## Tests
 
 - `tier_tests.zig`: stores into the running block and into a cached block,
-  through a writable alias of an exec-only mapping, and into pages that
-  share a wild mark slot; a kernel rewrite with and without a flush; a COW
+  through a writable alias of an exec-only mapping, and into more code
+  pages than a mark set has ways; a kernel rewrite with and without a flush; a COW
   copy; set_pgd; IC IVAU on this CPU, on another `kw_cpu` (fails without
   the epoch) and from another thread while the first CPU spins in kw_run;
   faults in a block and in the second half of a store pair; every budget

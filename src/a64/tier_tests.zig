@@ -136,22 +136,23 @@ test "a64 tier: a store through a writable alias of an exec-only mapping" {
     try t.expectEqual(@as(u64, 5), m.regs.x[0]);
 }
 
-test "a64 tier: stores into code of pages that share a wild mark slot" {
-    // Three code pages whose host pages hash to one mark slot (16 MiB
-    // apart): A, then C makes the slot wild, then D is decoded into it. D's
-    // write-TLB entry (through a writable alias) was filled before anything
-    // was marked, so it must have been flagged when the slot became wild;
-    // decoding D itself scans nothing.
-    var m = try Machine.initSize(t.allocator, 56 << 20);
+test "a64 tier: stores into code of pages that share a mark set" {
+    // More code pages than a mark set has ways, all in one set (host pages
+    // nmarks / mark_ways pages apart): marking the later ones evicts the
+    // marks of earlier ones, whose blocks must then revalidate (and mark
+    // again) before they run. Each page also has a writable alias; the last
+    // page's write-TLB entry is filled before anything is marked, so marking
+    // it must flag that entry. Every rewrite through an alias must be seen.
+    const n = kwemu.mark_ways + 2;
+    const stride: u64 = (kwemu.nmarks / kwemu.mark_ways) << 12;
+    var m = try Machine.initSize(t.allocator, (n + 2) * stride + (8 << 20));
     defer m.deinit();
-    const pa_a = m.frame();
-    const pa_c = pa_a + (16 << 20);
-    const pa_d = pa_a + (32 << 20);
-    m.next = (pa_d - mach.pa_base) + 4096;
-    m.map(0x10000, pa_a, R | X);
-    m.map(0x20000, pa_c, R | X);
-    m.map(0x30000, pa_d, R | X);
-    m.map(0x40000, pa_d, R | W);
+    const pa0 = m.frame();
+    m.next = (pa0 + (n - 1) * stride - mach.pa_base) + 4096;
+    for (0..n) |k| {
+        m.map(0x100000 + k * 0x10000, pa0 + k * stride, R | X);
+        m.map(0x800000 + k * 0x10000, pa0 + k * stride, R | W);
+    }
     m.code(0x50000, &.{ A.strw(3, 2, 0), A.svc });
     const put = struct {
         fn f(mm: *Machine, va: u64, imm: u32) void {
@@ -175,15 +176,21 @@ test "a64 tier: stores into code of pages that share a wild mark slot" {
             try expectEv(mm, mach.EV_SYSCALL, mm.run(100));
         }
     }.f;
-    put(&m, 0x10000, 1);
-    put(&m, 0x20000, 2);
-    put(&m, 0x30000, 3);
-    try store(&m, 0x40800, 0); // D's write-TLB entry, before any mark
-    try t.expectEqual(@as(u64, 1), try go(&m, 0x10000));
-    try t.expectEqual(@as(u64, 2), try go(&m, 0x20000)); // the slot becomes wild
-    try t.expectEqual(@as(u64, 3), try go(&m, 0x30000));
-    try store(&m, 0x40000, A.addi(0, 0, 7)); // through the alias
-    try t.expectEqual(@as(u64, 7), try go(&m, 0x30000));
+    for (0..n) |k| put(&m, 0x100000 + k * 0x10000, @intCast(k + 1));
+    try store(&m, 0x800000 + (n - 1) * 0x10000 + 0x800, 0); // before any mark
+    for (0..n) |k| try t.expectEqual(@as(u64, k + 1), try go(&m, 0x100000 + k * 0x10000));
+    // Rewrite every page through its alias, in two orders, running all
+    // pages in between (so marks keep being evicted and taken again).
+    for (0..2) |round| {
+        for (0..n) |j| {
+            const k = if (round == 0) j else n - 1 - j;
+            const imm: u32 = @intCast(20 * (round + 1) + k);
+            try store(&m, 0x800000 + k * 0x10000, A.addi(0, 0, imm));
+            try t.expectEqual(@as(u64, imm), try go(&m, 0x100000 + k * 0x10000));
+            for (0..n) |i| _ = try go(&m, 0x100000 + i * 0x10000);
+        }
+    }
+    for (0..n) |k| try t.expectEqual(@as(u64, 40 + k), try go(&m, 0x100000 + k * 0x10000));
 }
 
 test "a64 tier: kernel rewrite + flush, COW copy, set_pgd, and a rewrite made visible only by IC IVAU" {

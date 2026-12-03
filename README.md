@@ -217,7 +217,7 @@ the first run downloads the Alpine image (about 4 MB) from the GitHub
 release of your version and keeps it in `~/.cache/unkernel`.
 
 ```sh
-npx unkernel --distro debian                 # Debian 13 instead (about 57 MB, downloaded once)
+npx unkernel --distro debian                 # Debian 13 instead (about 78 MB, downloaded once)
 npx unkernel --distro none                   # no distro: the base shell (busybox)
 npx unkernel --data my-data.img              # changes persist on a /data disk, created on first use
 npx unkernel --display --sound               # a framebuffer and a sound card
@@ -405,6 +405,20 @@ named hosts with the host's `fetch()` and passes everything else to `inner`
 (`undefined`: nothing else). The page uses it to fetch Debian packages from
 a CORS mirror instead of through its Wisp proxy.
 
+```js
+const allowed = new Set(["example.org", "registry.npmjs.org"]);
+const net = policyBackend(wispBackend("wss://wisp.example/"),
+  ({ transport, name }) => transport === "tcp" && !!name && allowed.has(name),
+  { connectByName: true });
+```
+
+`policyBackend(inner, policy)` asks `policy` before each connection and UDP
+flow reaches `inner`: allow, refuse, or `{ host, port }` to send it
+elsewhere. On ports 443 and 80 it reads the name from the guest's TLS
+ClientHello (SNI) or HTTP `Host` first. That name is whatever the guest
+sent, so with `connectByName` the connection goes to the name that was
+checked rather than to the address the guest chose.
+
 ### Join a tailnet
 
 ```js
@@ -471,6 +485,19 @@ in a worker: `{ kind: "data", template: "bundled", backend: "opfs" }`);
 `BlockDevice` works too, and a disk of your own can be the root:
 `cmdline: "console=hvc0 root=/dev/wda rw"` with `initrd: null`.
 
+`distro` takes an image of your own too: an erofs or ext4 file system
+labelled `kwroot` with an aarch64 user space, a working `/bin/sh`, and an
+executable `/usr/local/sbin/kw-init` or `/sbin/init` that runs
+`/usr/lib/kw/rc` and keeps `/usr/bin/kwbox tty serve` running (for
+`exec()`, `spawn()` and mounts; both come from the base, laid over the
+image), plus `/usr/lib/kw-distro` (a name of `[a-z0-9]+`) for its changes
+to be kept on a data disk, and optionally an account `user` with `sudo`
+without a password (programs run as root without it, and the SDK logs a
+warning). The build of the
+released images (`guest/build.sh distro`, [guest/README.md](guest/README.md),
+Adding a distro) is the reference; those also carry a header that tells
+the SDK which part of the image a boot reads, to fetch it ahead over HTTP.
+
 ### Console and lifecycle
 
 ```js
@@ -496,7 +523,39 @@ exitCode, signal }`, also for a non-zero exit. Pass `encoding: "buffer"`
 for bytes, and `cwd` or `env` as you would to `child_process`. On the
 distro images programs run as the user `user` (uid 1000, in
 `/home/user`), who has `sudo` without a password; pass `user: "root"` (or
-another name or uid) to run as someone else. The base shell is root's.
+another name or uid) to run as someone else. The default is the account
+`user` where the guest's `/etc/passwd` has one, and root otherwise: the
+base shell is root's, and so is an image of your own without that account,
+for which the SDK logs one warning per kernel (through `log`) at the first
+program that names no `user`.
+
+A program gets a fixed environment, not a login shell's: the account's
+`HOME`, `USER`, `LOGNAME` and `SHELL`, a `PATH` of `/run/kw/bin`,
+`~/.local/bin`, the system's directories and `/usr/lib/kw/bin`, and `TERM`
+on a pty; nothing comes from the image's `/etc/profile`,
+`/etc/profile.d` or `/etc/environment`. `env` is applied over these and may
+replace them; for the profile, run a login shell (`exec("sh", ["-lc",
+"..."])`, or `spawn()` without a program). The working directory is the
+account's home unless `cwd` says otherwise. A program that cannot start
+rejects `exec()` and `spawn()` with a `PtyError` whose `code` is
+`"EREMOTE"` and whose message is the guest's: `kwtty: exec NAME: No such
+file or directory` (or `Permission denied`), `kwtty: chdir DIR: ...` for a
+bad `cwd`, `kwtty: no user NAME`. Its `stage` (`"exec"`, `"chdir"` or
+`"user"`) and `guestCode` (the errno name, such as `"ENOENT"`, `"EACCES"`
+or `"ENOTDIR"`; none for an unknown user) say the same without parsing. A
+program that starts and fails is not an error: `exec()` resolves with its
+`exitCode`. A guest that does not run unkernel's terminal server rejects
+with `ETIMEDOUT` after `timeout` (30 s by default).
+
+On every distro image, `node`, `npm`, `npx`, `bun`, `bunx`, `uv`, `uvx`,
+`claude`, `opencode` and `fx` are shims at the end of `PATH` (a version the
+image installs comes first). The first call downloads the current release
+for the user (Node's newest LTS), puts it in `~/.local/bin` and runs it;
+that takes a network and a while (`node --version` took 14 s on Debian,
+2026-12-01), and without a data disk the install is in guest memory and
+gone at the next boot; without a network the shim exits 127.
+`KW_NODE_VERSION`, `KW_BUN_VERSION`,
+`KW_UV_VERSION` and `KW_CLAUDE_VERSION` in `env` pick another version.
 
 ```js
 const sh = await vm.spawn();                     // a login shell on its own pty
@@ -508,7 +567,9 @@ console.log(await sh.ended);                     // { type: "exit", code: 0 }
 `spawn(file, args, { cols, rows })` runs a program on a pty, in the
 zigpty / node-pty shape, with `resize()`, `kill(signal)` and `close()` (a
 hangup). Run as many as you like. Keep reading `output`: the guest program
-waits while nobody does.
+waits while nobody does. With `detachable: true` the session survives a
+snapshot and restore, to be taken over with `attach()`; sessions on pipes
+and `exec()` cannot be detachable, and end at a restore.
 
 ```js
 const gz = await vm.spawn("gzip", ["-c"], { pty: false });
@@ -571,7 +632,12 @@ evaluated once per open), a `MemoryFs` you read and write from the host,
 `nodeFs(dir)`, or your own `Fs`: `getattr`, `readdir` and `open` by path,
 sync or async, plus whichever change methods you want. Mounts are served
 over 9p on vsock. Each guest write reaches the host as it happens, and a
-host change shows in the guest within a second.
+host change shows in the guest within a second: the guest mounts with
+`cache=readahead,metatimeout=1000`, so it reuses the names and attributes
+it has looked up for up to 1 s before it asks the host again, and until
+then a file the host rewrote reads with its old size (and the old content,
+if the guest had it cached). The options are fixed; there is no setting to
+shorten the window.
 
 ### Talk over vsock
 
@@ -845,9 +911,16 @@ the machine run on, `{ stop: true }` stops it, and `{ commit }` stops it only
 once the snapshot is stored, so a failed save never loses the machine.
 Disks are not copied: a restore needs the same disks, unwritten since, and
 the same devices and CPU count, or `createKernel()` rejects with the reason.
-Host mounts and detachable sessions survive; other vsock sessions and TCP
-connections are reset. The CLI's `--input '{save=FILE}'` and `--restore
-FILE` use it, and the page suspends a session with it.
+Host mounts (in worker mode only with `commit`) and detachable sessions
+survive a restore, and only a session on a pty can be detachable; other
+vsock sessions and TCP connections are reset. The encoded size grows with
+`memoryMiB` even for an idle guest (the base shell: 22 MiB at 512 MiB,
+76 MiB at 4 GiB, 2026-12-01), and `decodeSnapshot()` allocates the whole
+guest memory (on Node only the saved chunks take RAM, but each buffer
+counts in full in `process.memoryUsage().arrayBuffers`), so keep snapshots
+encoded and decode one just before its restore. The CLI's `--input
+'{save=FILE}'` and `--restore FILE` use it, and the page suspends a
+session with it.
 
 ### Run it in a worker
 
@@ -865,14 +938,28 @@ and the network are given as specs, which the worker builds: `{ kind:
 "file", path }` on Node, `{ kind: "http", url }` and `{ kind: "data",
 template: "bundled" }` in browsers. Input and frames go through shared
 memory when it is available (`vm.transport` says). This mode is
-experimental.
+experimental. An inline kernel runs on your thread, so a busy guest and
+your code take turns; a kernel in a worker runs in parallel with them. On
+Node (2026-12-01, Alpine), `createKernel()` resolved about 150 ms later
+with `worker: true` (starting the worker), and from then on an `exec()`
+round trip (about 2.5 ms) and guest code ran at the same speed in both
+modes. In worker mode a snapshot taken while host file systems are mounted
+needs `commit`.
 
-An SMP kernel (a bundle with the SMP patch) boots on several CPUs with
-`cpus: 4`, each CPU in a thread of its own on one shared memory. In
-browsers that needs a cross-origin isolated page and `worker: true`,
-because a CPU blocks while it waits for another, which a page's main
-thread may not; `webCpuBlocker()` says why it cannot, and
-`vm.stats().cpus` how many CPUs the kernel got.
+An SMP kernel boots on several CPUs with `cpus: 4` (at most `MAX_CPUS`,
+16, the kernel's limit), each CPU in a thread of its own on one shared
+memory. The bundled kernel carries the SMP kernel as a patch, which
+`createKernel()` applies when `cpus` is above 1, inline or in a worker. A
+kernel you pass as a `WebAssembly.Module` is used as it is, so compile it
+with `loadKernelModule(source, { smp: true })`. In browsers several CPUs
+need a cross-origin isolated page and `worker: true`, because a CPU blocks
+while it waits for another, which a page's main thread may not;
+`webCpuBlocker()` says why a page cannot. A kernel that cannot have the
+CPUs asked for (more than `MAX_CPUS`, a kernel without SMP, a thread that
+cannot start CPU threads) boots anyway, with a line in `log`:
+`vm.stats().cpus` is the number the guest runs on, and
+`vm.stats().cpuLimit` is then `{ requested, reason }`, with a reason such
+as `"max"`, `"module-not-smp"` or `"not-isolated"`.
 
 On a server, `worker: true` keeps the event loop free at no cost in speed,
 and `cpus: 4` gets most of what more CPUs give (about 3x on parallel work;
@@ -904,13 +991,27 @@ const router = new ConsoleRouter({               // kernel log lines apart from 
 vm.onOutput((bytes) => router.write(bytes));
 ```
 
+`memoryMiB` is the guest's memory: 2048 by default on Node, and in
+browsers a size for the device (`autoMemoryMiB()`). The host process gets
+a page of it only when the guest first touches it, but keeps it until the
+kernel stops and is collected: there is no balloon, so what the guest frees
+stays allocated on the host (a guest that wrote 700 MiB to `/tmp` and
+deleted it kept the Node process at about 900 MiB until it stopped,
+2026-12-01). Without a data disk the root file system's changes live in
+guest memory, and `/tmp`, `/run` and `/dev/shm` are memory too, with or
+without one: each is a tmpfs capped at half the guest's memory, and they
+share it. For more scratch space, raise `memoryMiB`, or attach a data disk
+and write outside `/tmp`.
+
 The SDK has some limits, on top of the kernel's [known
 limits](#-known-limits). There is no guest agent beyond terminal sessions, so
 you drive the guest through a terminal or its console, or over vsock with your
 own program. `stop()` doesn't shut the guest down cleanly, so prefer
-`poweroff`. Only one kernel can run per thread. Types ship as `.d.mts` and use
-the DOM's `WebAssembly` types, so a Node-only TypeScript project needs `"lib":
-["dom"]` or `skipLibCheck`.
+`poweroff`. Several kernels can run on one thread, but they share it: busy
+guests take turns, while `worker: true` gives each kernel a thread of its own,
+so they run in parallel. Types ship as `.d.mts` and use the DOM's
+`WebAssembly` types, so a Node-only TypeScript project needs `"lib": ["dom"]`
+or `skipLibCheck`.
 
 ## 🛠️ Building from source
 

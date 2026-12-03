@@ -254,13 +254,22 @@ pub inline fn nextPc(o: Op, pc: u64) u64 {
 }
 
 /// Bit i set = ConditionHolds(cond) for NZCV = i (N = bit 3 ... V = bit 0).
-pub fn condMask(cond: u4) u16 {
-    var m: u16 = 0;
-    for (0..16) |i| {
-        if (c.condHolds(@as(u32, @intCast(i)) << 28, cond)) m |= @as(u16, 1) << @intCast(i);
-    }
-    return m;
+/// A table: computed per decode, the 16 condHolds were 12-18% of the
+/// decoder's time in node (2026-12-01, perf).
+pub inline fn condMask(cond: u4) u16 {
+    return cond_masks[cond];
 }
+const cond_masks: [16]u16 = blk: {
+    var t: [16]u16 = undefined;
+    for (0..16) |cond| {
+        var m: u16 = 0;
+        for (0..16) |i| {
+            if (c.condHolds(@as(u32, @intCast(i)) << 28, @intCast(cond))) m |= @as(u16, 1) << @intCast(i);
+        }
+        t[cond] = m;
+    }
+    break :blk t;
+};
 
 // ---- helpers -------------------------------------------------------------------
 

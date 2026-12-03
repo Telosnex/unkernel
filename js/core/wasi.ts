@@ -58,8 +58,9 @@ const decoder = new TextDecoder();
 
 /**
  * A promise that never settles: parks a JSPI-suspended kernel stack for good.
- * A fresh one each time, so nothing keeps the parked stack (and with it the
- * kernel's memory) reachable once the host drops the Kernel.
+ * V8 keeps a suspended stack as a garbage-collection root, with everything
+ * its frames reach (the Kernel, its memory): only for a thread that ends
+ * anyway (a CPU thread); an exited kernel unwinds its stacks (stackDropped).
  */
 export function never(): Promise<never> {
 	return new Promise(() => {});
@@ -70,11 +71,12 @@ export const STACK_DROPPED: unique symbol = Symbol("unkernel stack dropped");
 
 /**
  * A rejected promise for a JSPI-suspended kernel stack that never runs
- * again (its task exited, or started on a fresh stack): the import throws
- * STACK_DROPPED there, which unwinds the stack without running kernel code
- * and frees it at once. Parked for good (never()) it is freed only by a
- * garbage collection, and Firefox allows a thread about 2000 stacks (2 GiB
- * at 1 MiB each): "too many continuation stacks".
+ * again (its task exited or started on a fresh stack, or the kernel
+ * exited): the import throws STACK_DROPPED there, which unwinds the stack
+ * without running kernel code and frees it at once. Parked for good
+ * (never()) it stays: V8 keeps a suspended stack as a garbage-collection
+ * root (and with it the kernel's memory), and Firefox allows a thread about
+ * 2000 stacks (2 GiB at 1 MiB each): "too many continuation stacks".
  */
 export function stackDropped(): Promise<never> {
 	return Promise.reject(STACK_DROPPED);
@@ -484,7 +486,7 @@ export class WasiHost {
 			// (console input, a network frame, a block completion: Kernel.wake)
 			// ends the wait early, possibly with no event at all.
 			poll_oneoff: new WebAssembly.Suspending((inp: number, out: number, nsubs: number, nevents: number) => {
-				if (k.result) return never();
+				if (k.result) return stackDropped();
 				if (!nsubs) return ERRNO.INVAL;
 				const subs = w.subscriptions(inp, nsubs);
 				const now = w.ready(subs);
@@ -501,7 +503,7 @@ export class WasiHost {
 				let wait = Infinity;
 				for (const s of subs)
 					if (s.tag === EVENTTYPE_CLOCK) wait = Math.min(wait, Number(s.deadline! - w.clockNs(s.clock!)) / 1e6);
-				return new Promise<number>((resolve) => {
+				return new Promise<number>((resolve, reject) => {
 					let timer: ReturnType<typeof setTimeout> | null = null;
 					let settled = false;
 					const done = () => {
@@ -510,7 +512,7 @@ export class WasiHost {
 						if (timer !== null) clearTimeout(timer);
 						k.idleWake = null;
 						k.poller?.awake();
-						if (k.result) return; // stopped while idle: stay parked
+						if (k.result) return reject(STACK_DROPPED); // stopped while idle: unwind, never run again
 						w.writeEvents(out, nevents, w.ready(subs));
 						resolve(ERRNO.SUCCESS);
 					};
@@ -523,14 +525,14 @@ export class WasiHost {
 			}),
 			// (JSPI) Let the event loop run while user code is busy.
 			sched_yield: new WebAssembly.Suspending(() => {
-				if (k.result) return never();
+				if (k.result) return stackDropped();
 				k.stats.yields++;
-				return yieldToEventLoop().then(() => (k.result ? never() : ERRNO.SUCCESS));
+				return yieldToEventLoop().then(() => (k.result ? stackDropped() : ERRNO.SUCCESS));
 			}),
-			// (JSPI) Parks the kernel forever: nothing may run after it.
+			// (JSPI) Ends the kernel: its stack unwinds, nothing may run after it.
 			proc_exit: new WebAssembly.Suspending((code: number) => {
 				w.exit(code);
-				return never();
+				return stackDropped();
 			}),
 		};
 	}

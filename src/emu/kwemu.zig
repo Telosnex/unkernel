@@ -130,9 +130,11 @@ const ten_renumber: u32 = 0xf000_0000;
 /// reset: its pc, host and compile countdown stay (a re-decode of the same
 /// pc and host takes the countdown over), and it is never revalidated.
 pub const op_gone: u32 = std.math.maxInt(u32);
-const nmarks = 4096;
+/// Code-page marks: `nmarks` entries in sets of `mark_ways`, keyed by host
+/// page (`markChunks`).
+pub const nmarks = 4096;
+pub const mark_ways = 8;
 const no_tgen = std.math.maxInt(u64);
-const mark_wild = std.math.maxInt(u64);
 
 const a64_state = @import("../a64/state.zig");
 const a64_tier = @import("../a64/tier.zig");
@@ -216,7 +218,8 @@ pub fn countGenWord(cpu: *Cpu, raw: u32, from_jit: bool) void {
     if (!stats_on) return;
     const t = &cpu.priv.stats.jit.gen_words;
     const key = @as(u64, raw & 0xffff_fc00) | 1 << 32;
-    var i: usize = @intCast(((raw >> 10) *% 0x9e37_79b1) >> 23);
+    const hash = (raw >> 10) *% 0x9e37_79b1;
+    var i: usize = @intCast(hash >> @clz(@as(u32, gen_words_n - 1)));
     var probes: usize = 0;
     while (true) : (probes += 1) {
         if (probes == 16) {
@@ -236,6 +239,47 @@ pub fn countGenWord(cpu: *Cpu, raw: u32, from_jit: bool) void {
 
 pub inline fn count(cpu: *Cpu, comptime field: []const u8, n: u64) void {
     if (stats_on) @field(cpu.priv.stats, field) += n;
+}
+
+/// -Dkwemu-stats: block-cache counters in the unused tail of JitStats.hb
+/// (`Gx.base + i`, past every op kind and before jitcore's `Cx`).
+pub const Gx = struct {
+    pub const base = 100;
+    /// Stores that took the code-page path (`codeStore`), those that hit a
+    /// marked chunk (the page's exec generations retired, the block ended),
+    /// pages whose mark made room in a full set (`markChunks`), and exec-TLB
+    /// entries retired by either.
+    pub const cs_calls = 0;
+    pub const cs_hits = 1;
+    pub const mark_evictions = 2;
+    pub const cs_retired = 3;
+    /// Per nursery reset (summed): full mark sets / marked pages.
+    pub const full_at_reset = 4;
+    pub const marked_at_reset = 5;
+    /// Block-table replacement (jitcore `victim`): a counting block lost its
+    /// way to a new block while the other way was compiled, and the
+    /// progress it lost; both ways compiled (a compiled block replaced);
+    /// survivors halved and the progress halving took.
+    pub const v_by_compiled = 6;
+    pub const v_by_compiled_lost = 7;
+    pub const v_both_compiled = 8;
+    pub const v_halved = 9;
+    pub const v_halved_lost = 10;
+    /// retireAll calls; IC IVAU (icInvalidate) calls.
+    pub const retire_all = 11;
+    pub const ic_inval = 12;
+    /// Interpreted instructions of blocks counting down, by log2 of the
+    /// progress the block had made (`cd_n` buckets; A64 tier.zig
+    /// countdownHist), and blocks whose progress crossed 2^15 / 2^16.
+    pub const cross15 = 13;
+    pub const cross16 = 14;
+    pub const cd_hist = 15;
+    pub const cd_n = 20;
+    pub const end = cd_hist + cd_n;
+};
+
+pub inline fn gx(cpu: *Cpu, i: usize, n: u64) void {
+    if (stats_on) cpu.priv.stats.jit.hb[Gx.base + i] += n;
 }
 
 /// Emulator-private part of struct kw_cpu.
@@ -345,6 +389,7 @@ pub const Cpu = extern struct {
     /// stays in the arena, so blocks that did not change cost one compare
     /// of their raw words.
     pub fn retireAll(self: *Cpu) void {
+        gx(self, Gx.retire_all, 1);
         for (&self.priv.tlb_x) |*e| {
             if (e.gen != 0) e.gen = self.newGen();
         }
@@ -359,6 +404,7 @@ pub const Cpu = extern struct {
     /// (an unmapped va has no decoded code that could still be trusted: its
     /// unmap was flushed).
     pub fn icInvalidate(self: *Cpu, va: u64) void {
+        gx(self, Gx.ic_inval, 1);
         const vpn = va >> page_shift;
         for (self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2]) |*e| {
             if (e.tag == vpn and e.gen != 0) e.gen = self.newGen();
@@ -521,71 +567,77 @@ pub const Cpu = extern struct {
 
     // ---- decoded-code tracking ------------------------------------------------
 
-    inline fn markSlot(self: *Cpu, host_page: u64) *Mark {
-        return &self.priv.marks[@intCast((host_page >> page_shift) & (nmarks - 1))];
+    /// The ways of the mark set of `host_page`.
+    inline fn markSet(self: *Cpu, host_page: u64) *[mark_ways]Mark {
+        const i: usize = @intCast((host_page >> page_shift) & (nmarks / mark_ways - 1));
+        return self.priv.marks[i * mark_ways ..][0..mark_ways];
+    }
+
+    /// The mark of `page` (its key: `page | 1`), or null.
+    inline fn markOf(self: *Cpu, page: u64) ?*Mark {
+        for (self.markSet(page)) |*m| if (m.key == page | 1) return m;
+        return null;
     }
 
     fn isMarked(self: *Cpu, host: u64) bool {
-        const page = host & ~page_mask;
-        const m = self.markSlot(page);
-        return m.mask != 0 and (m.key == page | 1 or m.key == mark_wild);
+        const m = self.markOf(host & ~page_mask) orelse return false;
+        return m.mask != 0;
     }
 
-    /// Record that `mask` chunks of `page` hold decoded code.
+    /// Record that `mask` chunks of `page` hold decoded code; stores to a
+    /// page that gets its first marked chunk take the slow path from now on.
     fn markCode(self: *Cpu, page: u64, mask: u64) void {
-        switch (self.markChunks(page, mask)) {
-            .none => {},
-            // Stores to this page must now take the slow path.
-            .page => for (&self.priv.tlb_w) |*e| {
-                if (e.tag != invalid_tag and e.tag & code_flag == 0 and (e.tag << page_shift) +% e.add == page)
-                    e.tag |= code_flag;
-            },
-            // The slot became wild, or a wild slot got its first bits:
-            // every page that hashes to it counts as marked now (isMarked),
-            // so flag all their entries.
-            .slot => {
-                const idx = (page >> page_shift) & (nmarks - 1);
-                for (&self.priv.tlb_w) |*e| {
-                    if (e.tag != invalid_tag and e.tag & code_flag == 0 and ((((e.tag << page_shift) +% e.add) >> page_shift) & (nmarks - 1)) == idx)
-                        e.tag |= code_flag;
-                }
-            },
+        if (!self.markChunks(page, mask)) return;
+        for (&self.priv.tlb_w) |*e| {
+            if (e.tag != invalid_tag and e.tag & code_flag == 0 and (e.tag << page_shift) +% e.add == page)
+                e.tag |= code_flag;
         }
     }
 
-    const Scan = enum { none, page, slot };
-
-    /// The mark part of `markCode`: which write-TLB entries need the flag
-    /// now. A slot keyed by one page flags that page's entries when its
-    /// first bits are set (later fills check `isMarked`; a store clears an
-    /// entry's flag only when the slot has no marked chunk left), so more
-    /// chunks of a marked page need no scan. A wild slot (two pages or more
-    /// share it) marks every page that hashes to it while its mask is not
-    /// 0: when it becomes wild, or gets bits again after a store cleared
-    /// them all, the entries of all those pages are flagged once; after
-    /// that every fill and every entry of them is flagged already. (Before
-    /// 2026-11-18 every mark of a wild slot scanned: about 300K scans of
-    /// the 1024 entries per `npm --version`.)
-    fn markChunks(self: *Cpu, page: u64, mask: u64) Scan {
-        const m = self.markSlot(page);
+    /// The mark part of `markCode`; true if `page` had no marked chunk
+    /// before (its write-TLB entries need the flag; later fills check
+    /// `isMarked`, and a store clears an entry's flag only when the page has
+    /// no marked chunk left). Marks are exact, one per page: a page that
+    /// finds its set full takes a way whose page has no marked chunk left,
+    /// else another way, and that page's exec-TLB generations are retired
+    /// (`unmarkPage`), so none of its blocks runs again before it is
+    /// revalidated, which marks it again. (A slot shared by the pages that
+    /// hashed to it, as before 2026-12-01, flagged the stores of every page
+    /// of the slot, and one of them that hit a shared chunk retired every
+    /// exec-TLB generation: ~180K times per run of Firefox's page load.)
+    fn markChunks(self: *Cpu, page: u64, mask: u64) bool {
+        const set = self.markSet(page);
         const key = page | 1;
-        const was = m.mask;
-        if (m.key == key) {
-            m.mask |= mask;
-            return if (was == 0) .page else .none;
+        var free: ?*Mark = null;
+        for (set) |*m| {
+            if (m.key == key) {
+                const was = m.mask;
+                m.mask |= mask;
+                return was == 0;
+            }
+            if (free == null and m.mask == 0) free = m;
         }
-        if (m.key == mark_wild) {
-            m.mask |= mask;
-            return if (was == 0) .slot else .none;
+        const m = free orelse blk: {
+            // Full: a way picked by the low bits of the generation counter.
+            const v = &set[@intCast(self.priv.gen & (mark_ways - 1))];
+            gx(self, Gx.mark_evictions, 1);
+            self.unmarkPage(v.key & ~@as(u64, 1));
+            break :blk v;
+        };
+        m.key = key;
+        m.mask = mask;
+        return true;
+    }
+
+    /// Retire the exec-TLB generations of every mapping of host `page`: its
+    /// blocks are revalidated (same raw words) before they run again.
+    fn unmarkPage(self: *Cpu, page: u64) void {
+        for (&self.priv.tlb_x) |*e| {
+            if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) {
+                gx(self, Gx.cs_retired, 1);
+                e.gen = self.newGen();
+            }
         }
-        if (m.key == 0 or was == 0) {
-            m.key = key;
-            m.mask = mask;
-            return .page;
-        }
-        m.key = mark_wild;
-        m.mask |= mask;
-        return .slot;
     }
 
     /// A store of `len` bytes at host address `host` (in a code-flagged
@@ -593,15 +645,13 @@ pub const Cpu = extern struct {
     /// still holds marked code.
     noinline fn codeStore(self: *Cpu, host: u64, len: u64) bool {
         const page = host & ~page_mask;
-        const m = self.markSlot(page);
-        if (m.key != page | 1 and m.key != mark_wild) return false;
+        gx(self, Gx.cs_calls, 1);
+        const m = self.markOf(page) orelse return false;
         const bits = chunkMask(host & page_mask, len);
         if (m.mask & bits != 0) {
+            gx(self, Gx.cs_hits, 1);
             m.mask &= ~bits;
-            for (&self.priv.tlb_x) |*e| {
-                if (e.gen != 0 and (m.key == mark_wild or (e.tag << page_shift) +% e.add == page))
-                    e.gen = self.newGen();
-            }
+            self.unmarkPage(page);
             self.priv.smc = 1;
         }
         return m.mask != 0;
@@ -641,6 +691,12 @@ pub const Cpu = extern struct {
     noinline fn resetNursery(self: *Cpu) void {
         count(self, "resets", 1);
         if (stats_on) a64_tier.axReset(self);
+        if (stats_on) for (0..nmarks / mark_ways) |i| {
+            var n: usize = 0;
+            for (self.priv.marks[i * mark_ways ..][0..mark_ways]) |m| n += @intFromBool(m.mask != 0);
+            gx(self, Gx.marked_at_reset, n);
+            if (n == mark_ways) gx(self, Gx.full_at_reset, 1);
+        };
         // Code marks are rebuilt from the blocks whose ops stay: only
         // tenured blocks can still be valid.
         self.clearMarks();

@@ -403,12 +403,14 @@ Open:
   zero input, only once FPSR.IXC is set) inline
   (generic.zig), and where the host compiles SIMD the integer AdvSIMD
   ops, the AdvSIMD FP forms a64/jit.md lists (vector arithmetic, min/max,
-  compares, single-precision FMLA/FMLS and conversions; a fast path, and
+  compares, single-precision FMLA/FMLS (and 2D where the host's relaxed
+  multiply-adds are fused) and conversions; a fast path, and
   off it a call that stores only the V registers read), LD1/ST1, LDP/STP
   of V registers, AES, PMULL, SHA1, SHA256 and SHA512 (vec.zig); the
   other generic ops (among them the scalar AdvSIMD FP forms, pairwise and
   across-lanes FP, FMULX, FABD, FACGE/FACGT, the reciprocal estimates and
-  steps, FRINT*, the other FCVT* and the 2D FMLA/FMLS and conversions)
+  steps, FRINT*, the other FCVT* and, without fused multiply-adds, the 2D
+  FMLA/FMLS, and conversions)
   are calls of the reference interpreter through the kernel's function
   table, with the module's registers spilled around them (2026-11-24).
   Exclusives, LDAR/STLR and the LSE atomics are inline too, with wasm

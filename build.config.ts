@@ -60,10 +60,10 @@ const VK_WASM = process.env.UNKERNEL_VK || "vendor/build/vk/kwvk-naga.wasm";
  * Worker entries and the module that starts each one with
  * `new URL("./<entry>", import.meta.url)`. The build bundles the entry
  * into a standalone chunk and replaces that expression with `wrap` of the
- * chunk's code as a string literal: on Node the string itself
- * (new Worker(code, { eval: true })), in browsers a Blob URL made from it
- * (js/web/worker.ts). `entries` are the dist entries that must carry it;
- * every other entry must not.
+ * chunk's code as a string literal: on Node a data: URL made from it
+ * (nodeWorkerUrl), in browsers a Blob URL made from it (js/web/worker.ts).
+ * `entries` are the dist entries that must carry it; every other entry
+ * must not.
  */
 interface WorkerSpec {
 	name: string;
@@ -75,10 +75,27 @@ interface WorkerSpec {
 	/** Workers this worker starts itself: inlined into its own bundle first. */
 	nested?: string[];
 }
+/**
+ * A Node worker's code as a `data:text/javascript` URL, which Node always
+ * loads as an ES module. `new Worker(code, { eval: true })` runs the code
+ * as an ES module only when Node detects its module syntax, which
+ * `--no-experimental-detect-module` (inherited by workers) turns off.
+ * The bundle imports only Node built-ins, which resolve from a data: URL.
+ *
+ * The URL is a literal made at build time, escaped only where the URL
+ * parser would change the code (it removes tabs and newlines, and `?` and
+ * `#` end the path) and at `%` (Node percent-decodes the body), so a spawn
+ * only parses it. With encodeURIComponent at run time the URL was 40%
+ * longer than the code instead of 3%, and the kernel worker's start took
+ * about 5 ms and 0.4 MiB of its heap more.
+ */
+const DATA_URL = "data:text/javascript,";
+const nodeWorkerUrl = (s: string) =>
+	`new URL(${JSON.stringify(DATA_URL + (JSON.parse(s) as string).replace(/[%#?\t\n\r]/g, (c) => `%${c.charCodeAt(0).toString(16).padStart(2, "0").toUpperCase()}`))})`;
 const WORKERS: WorkerSpec[] = [
-	{ name: "cpu", starter: "js/node/cpu.ts", entry: "js/node/cpu-entry.ts", platform: "node", wrap: (s: string) => s, entries: ["node.mjs", "cli.mjs"] },
-	{ name: "node", starter: "js/node/worker.ts", entry: "js/node/worker-entry.ts", platform: "node", wrap: (s: string) => s, entries: ["node.mjs", "cli.mjs"], nested: ["cpu"] },
-	{ name: "wasi", starter: "js/node/wasi.ts", entry: "js/node/wasi-entry.ts", platform: "node", wrap: (s: string) => s, entries: ["node.mjs", "cli.mjs"] },
+	{ name: "cpu", starter: "js/node/cpu.ts", entry: "js/node/cpu-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"] },
+	{ name: "node", starter: "js/node/worker.ts", entry: "js/node/worker-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"], nested: ["cpu"] },
+	{ name: "wasi", starter: "js/node/wasi.ts", entry: "js/node/wasi-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"] },
 	{ name: "webwasi", starter: "js/web/wasi.ts", entry: "js/web/web-wasi-entry.ts", platform: "browser", wrap: (s: string) => `inlineWasiUrl(${s})`, entries: ["web.mjs"] },
 	{ name: "webcpu", starter: "js/web/cpu.ts", entry: "js/web/web-cpu-entry.ts", platform: "browser", wrap: (s: string) => `inlineCpuUrl(${s})`, entries: ["web.mjs"] },
 	{ name: "web", starter: "js/web/worker.ts", entry: "js/web/web-worker-entry.ts", platform: "browser", wrap: (s: string) => `inlineWorkerUrl(${s})`, entries: ["web.mjs"], nested: ["webcpu"] },
@@ -105,8 +122,9 @@ async function loadRolldown(pkgDir: string): Promise<Rolldown> {
 /** `code` without the string literals that hold an inlined worker. */
 function withoutWorkerStrings(code: string): string {
 	for (let at = code.indexOf(WORKER_MARK); at >= 0; at = code.indexOf(WORKER_MARK)) {
-		const start = at - 1, q = code[start]!;
-		if (q !== '"' && q !== "'" && q !== "`") throw new Error("an inlined worker is not at the start of a string literal");
+		const lead = code.startsWith(DATA_URL, at - DATA_URL.length) ? DATA_URL.length : 0;
+		const start = at - lead - 1, q = code[start]!;
+		if (q !== '"' && q !== "'" && q !== "`") throw new Error("an inlined worker is not at the start of a string literal (or of a data: URL)");
 		let end = at;
 		while (end < code.length && code[end] !== q) end += code[end] === "\\" ? 2 : 1;
 		code = code.slice(0, start) + code.slice(end + 1);

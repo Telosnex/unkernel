@@ -314,7 +314,7 @@ try {
 		if (!await waitFor("typeof globalThis.KW?.ready === 'function'", 120000)) throw new Error(`the page did not load: ${await evaluate("location.href + ' | ' + document.body?.innerText.replace(/\\s+/g, ' ').slice(0, 600)").catch((e) => e.message)}`);
 		await evaluate("KW.ready().then(() => 1)");
 	};
-	const base = `http://127.0.0.1:${port}/?distro=debian${cpus !== "0" ? `&cpus=${cpus}` : ""}&mem=${firefoxTest ? 2048 : 1024}&autosuspend=0&askleave=0&autohide=0`;
+	const base = `http://127.0.0.1:${port}/?distro=debian${cpus !== "0" ? `&cpus=${cpus}` : ""}&mem=${firefoxTest ? 2048 : 1024}&autosuspend=0&askleave=0&desktop=unkernel`;
 
 	// --- input as a keyboard and a mouse send it (Input.dispatch*) ---
 	const MOD = { alt: 1, ctrl: 2, meta: 4, shift: 8 };

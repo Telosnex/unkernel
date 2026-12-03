@@ -56,6 +56,8 @@ pub const Kind = enum(u8) {
     mrs_k,
     /// NZCV = compare of Sn/Dn with Sm/Dm or +0 (FCMP, FCMPE)
     fcmp,
+    /// FCCMP/FCCMPE: compare when condition k holds, otherwise install NZCV from d.
+    fccmp,
     /// Sd/Dd = Sn/Dn op Sm/Dm (FMUL, FDIV, FADD, FSUB: op 0..3; h: double)
     farith,
     /// Sd/Dd = sqrt(Sn/Dn) (FSQRT)
@@ -76,6 +78,8 @@ pub const Kind = enum(u8) {
     /// Wd/Xd = Sn/Dn rounded towards zero (FCVTZS, FCVTZU (integer): op 1
     /// unsigned; q: Xd)
     cvtz,
+    /// FCVTAS/FCVTAU Wd, Sn (nearest with ties away).
+    cvta,
     /// Dd = Sn (h 0) or Sd = Dn (h 1) (FCVT)
     fcvt,
 };
@@ -202,11 +206,13 @@ fn decodeFp(raw: u32, d: u8, n: u8, m: u8) ?Fast {
     if (bits(raw, 15, 10) == 0) {
         return switch (bits(raw, 20, 16)) {
             0b00_010, 0b00_011 => .{ .kind = .cvtf, .d = d, .n = n, .h = h, .q = sf, .op = @intCast(bits(raw, 16, 16)), .raw = raw },
+            0b00_100, 0b00_101 => if (!sf and h == 0) .{ .kind = .cvta, .d = d, .n = n, .op = @intCast(bits(raw, 16, 16)), .raw = raw } else null,
             0b11_000, 0b11_001 => .{ .kind = .cvtz, .d = d, .n = n, .h = h, .q = sf, .op = @intCast(bits(raw, 16, 16)), .raw = raw },
             else => null,
         };
     }
     if (sf) return null; // M
+    if (bits(raw, 11, 10) == 0b01) return .{ .kind = .fccmp, .n = n, .m = m, .h = h, .d = d & 15, .k = ops.condMask(@intCast(bits(raw, 15, 12))) };
     // 1 source: opcode 10000 Rn Rd
     if (bits(raw, 14, 10) == 0b10000) {
         return switch (bits(raw, 20, 15)) {
@@ -255,6 +261,7 @@ pub fn usage(f: Fast) Use {
         .dup => cm.rd(xs(f.n)).with(cm.wr(vlo(f.d))),
         .mrs_fp, .mrs_k => cm.wr(xs(f.d)),
         .mrs_nzcv => cm.wr(xs(f.d)).with(.{ .flags_read = true }),
+        .fccmp => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(.{ .flags_read = true, .flags_write = true }),
         .fcmp => cm.rd(vlo(f.n)).with(if (f.zero) .{} else cm.rd(vlo(f.m))).with(.{ .flags_write = true }),
         .farith, .fminmax => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(cm.wr(vlo(f.d))),
         .fmadd => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(cm.rd(vlo(f.a))).with(cm.wr(vlo(f.d))),
@@ -262,7 +269,7 @@ pub fn usage(f: Fast) Use {
         .fimm => cm.wr(vlo(f.d)),
         .fcsel => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(cm.wr(vlo(f.d))).with(.{ .flags_read = true }),
         .cvtf => cm.rd(xs(f.n)).with(cm.wr(vlo(f.d))),
-        .cvtz => cm.rd(vlo(f.n)).with(cm.wr(xs(f.d))),
+        .cvtz, .cvta => cm.rd(vlo(f.n)).with(cm.wr(xs(f.d))),
     };
 }
 
@@ -399,22 +406,21 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             e.k64(f.k);
             cm.set(e, xs(f.d));
         },
-        .fcmp => {
+        .fcmp, .fccmp => {
+            if (f.kind == .fccmp) {
+                alu.cond(e, @intCast(f.k));
+                e.open(W.@"if", W.void_t);
+            }
             const dbl = f.h == 1;
-            // NaN operands (FPSR.IOC, unordered) and FPCR.FZ (denormal
-            // operands flushed, FPSR.IDC): the interpreter.
+            // NaNs and denormals flushed by FZ need the interpreter
+            // to produce the comparison flags and FPSR.IOC/IDC.
             isNan(e, f.n, dbl);
             if (!f.zero) {
                 isNan(e, f.m, dbl);
                 e.op(W.i32_or);
             }
-            e.get(jc.l_x);
-            e.addr();
-            e.mem(W.i32_load, 2, fpcr_off);
-            e.k32(24);
-            e.op(W.i32_shr_u);
-            e.k32(1);
-            e.op(W.i32_and);
+            fzOk(e, if (f.zero) &.{f.n} else &.{ f.n, f.m }, dbl, null, .registers);
+            e.op(W.i32_eqz);
             e.op(W.i32_or);
             e.open(W.@"if", W.void_t);
             e.handBack(at.k, at.pc);
@@ -432,9 +438,18 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             e.op(if (dbl) W.f64_lt else W.f32_lt);
             e.op(W.select);
             e.set(cm.l_nzcv);
+            if (f.kind == .fccmp) {
+                e.op(W.@"else");
+                e.k64(@as(u64, f.d) << 28);
+                e.set(cm.l_nzcv);
+                e.close();
+            }
             alu.exactNow(e);
         },
-        .farith, .fsqrt, .cvtf, .cvtz, .fcvt, .fminmax, .fmadd => fpFast(e, f, at),
+        .fcvt, .fminmax => {
+            if (at.k >= e.x.scalar_end and !emitRangeRun(e, f, at)) fpFast(e, f, at);
+        },
+        .farith, .fsqrt, .cvtf, .cvtz, .cvta, .fmadd => fpFast(e, f, at),
         .fmov1 => {
             const sign: u64 = if (f.h == 1) 1 << 63 else 1 << 31;
             cm.get(e, vlo(f.n));
@@ -499,7 +514,10 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
 // the integer's significant bits or the single's round trip to double.
 
 const fpsr_off = fpcr_off + 4;
-const fpcr_fast_mask: i32 = @bitCast(c.FPCR_FZ | (3 << c.FPCR_RMODE_SHIFT));
+// FZ is not in the mask: with FPCR.FZ set the fast paths also need every
+// operand to be a non-denormal (fzOk), and then FZ changes nothing (results
+// are already checked to be normal numbers or exact zeros).
+const fpcr_fast_mask: i32 = @bitCast(@as(u32, 3 << c.FPCR_RMODE_SHIFT));
 
 const Fo = struct {
     const f32_abs = 0x8b;
@@ -521,6 +539,7 @@ const Fo = struct {
     const f64_div = 0xa3;
     const f64_min = 0xa4;
     const f64_max = 0xa5;
+    const f64_copysign = 0xa6;
     const f32_neg = 0x8c;
     const f64_ne = 0x62;
     const f64_lt = 0x63;
@@ -672,7 +691,7 @@ fn splitD(e: *Emit, l: u32, hi: u32, lo: u32, tmp: u32) void {
     popF(e, lo, true);
 }
 
-/// Push the i32 "FPCR allows the fast path" (round to nearest, FZ = 0).
+/// Push the i32 "FPCR selects round to nearest".
 fn fpcrFast(e: *Emit) void {
     e.get(jc.l_x);
     e.addr();
@@ -705,14 +724,53 @@ fn fastFrom(e: *Emit, l: u32) void {
     e.op(W.i64_eqz);
 }
 
-/// Push the i32 "FPCR.FZ is clear".
-fn fzClear(e: *Emit) void {
-    e.get(jc.l_x);
-    e.addr();
-    e.mem(W.i32_load, 2, fpcr_off);
+/// Push the i32 "FPCR.FZ is clear, or no operand in `ls` is a denormal".
+/// Use the FPCR/FPSR word already loaded by fastIxc when available. Only
+/// inspect operands when FZ is set. Callers also exclude any result that
+/// could be tiny before rounding (an exact zero is safe).
+fn fzOk(e: *Emit, ls: []const u32, dbl: bool, saved: ?u32, comptime source: enum { locals, registers }) void {
+    if (saved) |l| {
+        e.get(l);
+        e.op(W.i32_wrap);
+    } else {
+        e.get(jc.l_x);
+        e.addr();
+        e.mem(W.i32_load, 2, fpcr_off);
+    }
     e.k32(@bitCast(c.FPCR_FZ));
     e.op(W.i32_and);
-    e.op(W.i32_eqz);
+    e.open(W.@"if", W.i32_t);
+    // Shift out the sign and subtract one: zero wraps, a denormal is
+    // below the threshold, and a normal, infinity or NaN is above it.
+    const top: u6 = if (dbl) 53 else 56;
+    for (ls, 0..) |l, i| {
+        switch (source) {
+            .locals => e.get(l),
+            .registers => cm.get(e, vlo(@intCast(l))),
+        }
+        e.k64(if (dbl) 1 else 33);
+        e.op(W.i64_shl);
+        e.k64(1);
+        e.op(W.i64_sub);
+        e.k64((@as(u64, 1) << top) - 1);
+        e.op(W.i64_ge_u);
+        if (i > 0) e.op(W.i32_and);
+    }
+    e.op(W.@"else");
+    e.k32(1);
+    e.close();
+}
+
+/// Append the FZ condition for fpFast's arithmetic and conversion
+/// operands. An integer source needs no check.
+fn guardFz(e: *Emit, f: Fast, dbl: bool, ln: u32, lm: u32) void {
+    const saved = if (f.kind == .fcvt and !dbl) null else cm.l_t + 7;
+    switch (f.kind) {
+        .farith => fzOk(e, &.{ ln, lm }, dbl, saved, .locals),
+        .fsqrt, .fcvt => fzOk(e, &.{ln}, dbl, saved, .locals),
+        else => return,
+    }
+    e.op(W.i32_and);
 }
 
 /// Push the i32 "the i64 mag (an integer magnitude, as the u64 in local l)
@@ -757,12 +815,130 @@ fn fpSlow(e: *Emit, f: Fast, at: At) void {
     e.k64(at.pc);
     e.callTable(@intFromPtr(&opexec.jitGeneric));
     e.op(W.drop);
-    if (f.kind != .cvtz) return cm.loadV(e, f.d);
+    if (f.kind != .cvtz and f.kind != .cvta) return cm.loadV(e, f.d);
     if (xs(f.d) == ops.zr) return;
     e.get(jc.l_x);
     e.addr();
     e.mem(W.i64_load, 3, cm.off(xs(f.d)));
     cm.set(e, xs(f.d));
+}
+
+const RangeValue = union(enum) {
+    single: u8,
+    double: u8,
+    scratch: u32,
+
+    fn source(values: *const [32]?RangeValue, reg: u8, dbl: bool) RangeValue {
+        return values[reg] orelse if (dbl) .{ .double = reg } else .{ .single = reg };
+    }
+
+    fn push(value: RangeValue, e: *Emit) void {
+        switch (value) {
+            .single => |reg| fp(e, reg, false),
+            .double => |reg| {
+                fp(e, reg, true);
+                e.op(Fo.f32_demote);
+            },
+            .scratch => |local| pushF(e, local, false),
+        }
+    }
+};
+
+/// A run of scalar FCVT and min/max only selects or changes the precision
+/// of its inputs. For zeros and normals exactly representable as binary32,
+/// none of these operations can round, signal or flush, under any FPCR.
+/// Check each live-in once. A differently sized read of a previous result
+/// is a bit reinterpretation and ends the run.
+fn emitRangeRun(e: *Emit, first: Fast, at: At) bool {
+    var run: [cm.n_u]Fast = undefined;
+    var count: usize = 0;
+    var conversions: usize = 0;
+    var writes: u32 = 0;
+    var doubles: u32 = 0;
+    var single_in: u32 = 0;
+    var double_in: u32 = 0;
+    for (e.x.member[at.k..]) |o| {
+        if (count == run.len or o.h != .generic) break;
+        const f = if (count == 0) first else decode(o.aux()) orelse break;
+        if (f.kind != .fcvt and f.kind != .fminmax) break;
+        const inputs = (@as(u32, 1) << @intCast(f.n)) | (if (f.kind == .fminmax) @as(u32, 1) << @intCast(f.m) else 0);
+        const dbl = f.h == 1;
+        if (inputs & writes & (if (dbl) ~doubles else doubles) != 0) break;
+        if (dbl) double_in |= inputs & ~writes else single_in |= inputs & ~writes;
+        const d = @as(u32, 1) << @intCast(f.d);
+        writes |= d;
+        if (dbl != (f.kind == .fcvt)) doubles |= d else doubles &= ~d;
+        conversions += @intFromBool(f.kind == .fcvt);
+        run[count] = f;
+        count += 1;
+    }
+    if (count < 3 or conversions == 0 or conversions == count) return false;
+    e.x.scalar_end = at.k + count;
+    e.k32(1);
+    inline for (.{ false, true }) |dbl| {
+        var mask = if (dbl) double_in else single_in;
+        while (mask != 0) : (mask &= mask - 1) {
+            const r: u8 = @intCast(@ctz(mask));
+            fp(e, r, dbl);
+            if (dbl) e.op(Fo.f32_demote);
+            popF(e, cm.l_t, false);
+            // The allowed single exponents lie strictly inside the normal
+            // range (plus signed zeros). This conservative bound is enough.
+            inRangeOrZero(e, cm.l_t, false);
+            if (dbl) {
+                pushSD(e, cm.l_t);
+                fp(e, r, true);
+                e.op(W.f64_eq);
+                e.op(W.i32_and);
+            }
+            e.op(W.i32_and);
+        }
+    }
+    e.open(W.@"if", W.void_t);
+    // Conversions of the proven inputs are exact. Track their binary32
+    // values, only materialising the architectural width on the last write.
+    var values: [32]?RangeValue = @splat(null);
+    for (run[0..count], 0..) |f, i| {
+        const dbl = f.h == 1;
+        const n = RangeValue.source(&values, f.n, dbl);
+        if (f.kind == .fcvt) {
+            values[f.d] = n;
+        } else {
+            n.push(e);
+            RangeValue.source(&values, f.m, dbl).push(e);
+            e.op(if (f.op & 1 != 0) Fo.f32_min else Fo.f32_max);
+            const local = cm.l_u + @as(u32, @intCast(i));
+            popF(e, local, false);
+            values[f.d] = .{ .scratch = local };
+        }
+    }
+    // Stage all results before writing back an original input register.
+    var outputs = writes;
+    while (outputs != 0) : (outputs &= outputs - 1) {
+        const d = @ctz(outputs);
+        values[d].?.push(e);
+        if ((doubles >> @intCast(d)) & 1 != 0) {
+            e.op(Fo.f64_promote);
+            e.op(Fo.i64_reinterpret);
+        } else {
+            e.op(Fo.i32_reinterpret);
+            e.op(W.i64_ext_u);
+        }
+    }
+    while (writes != 0) {
+        const d: u5 = @intCast(31 - @clz(writes));
+        cm.setScalar(e, vlo(d));
+        writes &= ~(@as(u32, 1) << d);
+    }
+    e.op(W.@"else");
+    for (run[0..count], 0..) |f, i| {
+        var next = at;
+        next.k += i;
+        next.pc +%= 4 * i;
+        fpFast(e, f, next);
+    }
+    e.close();
+    return true;
 }
 
 /// FADD, FSUB, FMUL, FDIV, FSQRT, FMAX/FMIN(NM), FMADD/FMSUB/FNMADD/FNMSUB,
@@ -773,7 +949,8 @@ fn fpSlow(e: *Emit, f: Fast, at: At) void {
 /// register has no local of its own, t7 "fast path taken" (FMADD); FMADD
 /// also uses l_u + 0..7.
 fn fpFast(e: *Emit, f: Fast, at: At) void {
-    if (f.kind == .cvtz) return cvtz(e, f, at);
+    if (f.kind == .cvtz or f.kind == .cvta) return fpToInt(e, f, at);
+    if (f.kind == .fmadd and e.simd and jc.fma_ok) return fmaFused(e, f, at);
     const dbl = f.h == 1;
     const t0 = cm.l_t;
     const t1 = cm.l_t + 1;
@@ -789,7 +966,7 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
         pushF(e, lm, dbl);
         fop(e, dbl, if (f.op & 1 != 0) Fo.f64_min else Fo.f64_max, if (f.op & 1 != 0) Fo.f32_min else Fo.f32_max);
         popF(e, t0, dbl);
-        fzClear(e);
+        fzOk(e, &.{ ln, lm }, dbl, null, .locals);
         pushF(e, t0, dbl);
         pushF(e, t0, dbl);
         e.op(if (dbl) W.f64_eq else W.f32_eq);
@@ -991,6 +1168,7 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
     // so the result is all there is to write. t7 keeps FPCR and FPSR.
     if (f.kind == .fcvt and !dbl) fpcrFast(e) else fastIxc(e, t7);
     e.op(W.i32_and);
+    guardFz(e, f, dbl, ln, lm);
     e.open(W.@"if", W.void_t);
     e.get(t0);
     cm.setScalar(e, vlo(f.d));
@@ -1035,6 +1213,7 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
             e.op(W.i32_and);
             fastFrom(e, t7);
             e.op(W.i32_and);
+            guardFz(e, f, dbl, ln, lm);
             e.open(W.@"if", W.void_t);
             // inexact = err != 0
             pushF(e, t3, dbl);
@@ -1081,6 +1260,7 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
             e.op(W.i32_or);
             fastFrom(e, t7);
             e.op(W.i32_and);
+            guardFz(e, f, dbl, ln, lm);
             e.open(W.@"if", W.void_t);
             pushSD(e, t0);
             pushF(e, ln, true);
@@ -1094,6 +1274,89 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
         },
         else => unreachable,
     }
+    e.close();
+}
+
+/// FMADD, FMSUB, FNMADD, FNMSUB where the host's relaxed multiply-adds are
+/// fused (jitcore.zig cap_fma): lane 0 of f64x2/f32x4 relaxed_madd (FMADD,
+/// FNMSUB) or relaxed_nmadd (FMSUB, FNMADD) of Vn, Vm and Va (negated for
+/// FNMADD, FNMSUB), each with its lane 0 in every lane, so the other lanes
+/// compute the same and are dropped. Arm's FPMulAdd negates operands, which
+/// for every number (zeros too) is IEEE fma with the product or addend
+/// negated, as these ops are. The hot path, one test: FPCR fast, FPSR.IXC
+/// set, and a result in range (as FADD's: no operand was a NaN or an
+/// infinity, and nothing but IXC can arise). Behind it an exact zero: a
+/// zero addend and a zero factor (the result then is a zero, from no
+/// flag, unless the other factor is an infinity or a NaN, which the result
+/// shows), with any FPSR. Anything else calls the interpreter: with FPSR.IXC
+/// clear inexactness would need the FMA's error (ErrFma, about 20 more
+/// ops), and the state is brief (IXC is sticky). The operands are looked
+/// at only for a zero result (extracting them for every cold pass cost
+/// the IXC-clear case about 3%). Locals: t0 the result, t1 "an exact
+/// zero", t4..t6 the operands on the cold path.
+fn fmaFused(e: *Emit, f: Fast, at: At) void {
+    const dbl = f.h == 1;
+    const t0 = cm.l_t;
+    const t1 = cm.l_t + 1;
+    const t7 = cm.l_t + 7;
+    const neg_a = (f.op & 2) != 0;
+    const neg_p = ((f.op >> 1) ^ (f.op & 1)) != 0;
+    for ([_]u8{ f.n, f.m, f.a }) |r| {
+        cm.getV(e, r);
+        if (dbl) {
+            e.vlane(cm.S.i64x2_extract_lane, 0);
+            e.vop(cm.S.i64x2_splat);
+        } else {
+            e.vlane(cm.S.i32x4_extract_lane, 0);
+            e.vop(cm.S.i32x4_splat);
+        }
+    }
+    if (neg_a) e.vop(if (dbl) cm.S.f64x2_neg else cm.S.f32x4_neg);
+    e.vop(if (dbl)
+        (if (neg_p) cm.S.f64x2_relaxed_nmadd else cm.S.f64x2_relaxed_madd)
+    else if (neg_p) cm.S.f32x4_relaxed_nmadd else cm.S.f32x4_relaxed_madd);
+    if (dbl) e.vlane(cm.S.i64x2_extract_lane, 0) else {
+        e.vlane(cm.S.i32x4_extract_lane, 0);
+        e.op(W.i64_ext_u);
+    }
+    e.set(t0);
+    inRange(e, t0, dbl);
+    fastIxc(e, t7);
+    e.op(W.i32_and);
+    fzOk(e, &.{ f.n, f.m, f.a }, dbl, t7, .registers);
+    e.op(W.i32_and);
+    e.open(W.@"if", W.void_t);
+    e.get(t0);
+    cm.setScalar(e, vlo(f.d));
+    e.op(W.@"else");
+    // t1 = "an exact zero", the operands looked at only for a zero result
+    e.k64(0);
+    e.set(t1);
+    isZero(e, t0, dbl);
+    e.open(W.@"if", W.void_t);
+    const ln = srcLocal(e, vlo(f.n), cm.l_t + 4);
+    const lm = srcLocal(e, vlo(f.m), cm.l_t + 5);
+    const la = srcLocal(e, vlo(f.a), cm.l_t + 6);
+    isZero(e, la, dbl);
+    isZero(e, ln, dbl);
+    isZero(e, lm, dbl);
+    e.op(W.i32_or);
+    e.op(W.i32_and);
+    fastFrom(e, t7);
+    e.op(W.i32_and);
+    fzOk(e, &.{ ln, lm, la }, dbl, t7, .locals);
+    e.op(W.i32_and);
+    e.op(W.i64_ext_u);
+    e.set(t1);
+    e.close();
+    e.get(t1);
+    e.op(W.i32_wrap);
+    e.open(W.@"if", W.void_t);
+    e.get(t0);
+    cm.setScalar(e, vlo(f.d));
+    e.op(W.@"else");
+    fpSlow(e, f, at);
+    e.close();
     e.close();
 }
 
@@ -1111,6 +1374,7 @@ fn coldExactOrZero(e: *Emit, f: Fast, at: At, dbl: bool, ln: u32, lm: u32) void 
         inRange(e, t0, false);
         fastFrom(e, t7);
         e.op(W.i32_and);
+        guardFz(e, f, dbl, ln, lm);
         e.open(W.@"if", W.void_t);
         if (f.kind == .fsqrt) {
             pushSD(e, t0);
@@ -1145,6 +1409,7 @@ fn coldExactOrZero(e: *Emit, f: Fast, at: At, dbl: bool, ln: u32, lm: u32) void 
     }
     fastFrom(e, t7);
     e.op(W.i32_and);
+    guardFz(e, f, dbl, ln, lm);
     e.open(W.@"if", W.void_t);
     e.get(t0);
     cm.setScalar(e, vlo(f.d));
@@ -1181,12 +1446,10 @@ fn orFpsr(e: *Emit, l: u32) void {
     e.mem(W.i32_store, 2, fpsr_off);
 }
 
-/// FCVTZS, FCVTZU (integer): fparith.toFixed rounding towards zero, all of
-/// it inline (a NaN gives 0, a value out of range saturates, both with
-/// IOC; a fraction sets IXC); only FPCR.FZ (a denormal operand flushed,
-/// IDC) takes the interpreter. Locals: t0 the result, t1 the flags, t2 the
-/// operand as an f64 (exact for a single).
-fn cvtz(e: *Emit, f: Fast, at: At) void {
+/// Float to integer, rounded toward zero (Z) or nearest with ties away (A).
+/// NaN and saturation set IOC. An in-range fraction sets IXC. Only a
+/// subnormal flushed by FPCR.FZ needs the interpreter for IDC.
+fn fpToInt(e: *Emit, f: Fast, at: At) void {
     const t0 = cm.l_t;
     const t1 = cm.l_t + 1;
     const t2 = cm.l_t + 2;
@@ -1194,6 +1457,19 @@ fn cvtz(e: *Emit, f: Fast, at: At) void {
     if (f.h == 1) pushF(e, ln, true) else pushSD(e, ln);
     e.op(Fo.i64_reinterpret);
     e.set(t2);
+    // For a binary32 source and a 32-bit destination, adding a signed half
+    // in binary64 cannot move an in-range value across the wrong integer.
+    // Keep the source for IXC; range-check the rounded value for IOC.
+    const rounded = if (f.kind == .cvta) cm.l_t + 3 else t2;
+    if (f.kind == .cvta) {
+        pushF(e, t2, true);
+        e.kf(0.5);
+        pushF(e, t2, true);
+        e.op(Fo.f64_copysign);
+        e.op(Fo.f64_add);
+        e.op(Fo.f64_trunc);
+        popF(e, rounded, true);
+    }
     // The open interval whose values truncate into range (-2^63 - 2048 is
     // the double below -2^63; both bounds fail for a NaN).
     const lo: f64, const hi: f64 = if (f.op == 1)
@@ -1207,17 +1483,17 @@ fn cvtz(e: *Emit, f: Fast, at: At) void {
     // saturated: NaN 0, negative min, positive max
     const smin: u64 = if (f.op == 1) 0 else @as(u64, 1) << width;
     const smax: u64 = if (f.op == 1) umax else (@as(u64, 1) << width) - 1;
-    fzClear(e);
+    fzOk(e, &.{ln}, f.h == 1, null, .locals);
     e.open(W.@"if", W.void_t);
-    pushF(e, t2, true);
+    pushF(e, rounded, true);
     e.kf(lo);
     e.op(Fo.f64_gt);
-    pushF(e, t2, true);
+    pushF(e, rounded, true);
     e.kf(hi);
     e.op(Fo.f64_lt);
     e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
-    pushF(e, t2, true);
+    pushF(e, rounded, true);
     e.op(if (f.op == 1) Fo.i64_trunc_f64_u else Fo.i64_trunc_f64_s);
     if (!f.q) andMask(e, 0xffff_ffff);
     e.set(t0);

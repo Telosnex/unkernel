@@ -202,6 +202,24 @@ pub fn targets(o: Op, b: *const Block) [2]?u64 {
     };
 }
 
+/// Where op o of member b continues, for grouping a v2 region's members into
+/// functions (jitcore.zig, `emitRegionV2`): branch targets, side exits, the
+/// fall-through of a conditional terminator, a call's return site (where
+/// the code goes on after the call), and every member after an indirect
+/// jump (an interpreter's dispatch). Not a call's target and not a return
+/// (BR X30): those are calls and returns between functions, not loops.
+pub const Edges = struct { t: [2]?u64 = .{ null, null }, all: bool = false };
+pub fn clusterEdges(o: Op, b: *const Block) Edges {
+    return switch (o.h) {
+        .bcond_x, .cbz_x, .tbz_x, .b, .goto => .{ .t = .{ o.imm, null } },
+        .bcond, .cbz, .tbz => .{ .t = .{ o.imm, b.end_pc } },
+        .bl => .{ .t = .{ b.end_pc, o.imm } },
+        .blr => .{ .t = .{ b.end_pc, null } },
+        .br => .{ .all = true },
+        else => .{},
+    };
+}
+
 /// After member b's terminator `last` (which set l_npc): continue at the
 /// members it may reach (an indirect one compares with every member).
 pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) void {

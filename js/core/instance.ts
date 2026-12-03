@@ -7,7 +7,7 @@
 // `worker: true` the kernel runs in a worker (worker-host.ts) instead.
 
 import type { BlockDevice, BlockStats } from "./block.ts";
-import type { CpuEndpoint, CpuInit } from "./cpu.ts";
+import type { CpuBlocker, CpuEndpoint, CpuInit, CpuLimit } from "./cpu.ts";
 import type { DisplayFrame, DisplayHost, DisplayMode, DisplayOption, DisplaySize, DisplayStats } from "./display.ts";
 import type { Evdev, InputHost, InputState, InputStats } from "./input.ts";
 import type { JitStats, KwemuStats } from "./jit.ts";
@@ -20,7 +20,7 @@ import { SerialHost, serialPorts, type Serial, type SerialOption, type SerialSta
 import { BluetoothHost, type Bluetooth, type BluetoothOption, type BluetoothStats } from "./bluetooth.ts";
 import { UsbHost, UsbWorkerSide, attachUsbBackends, usbPorts, type Usb, type UsbOption, type UsbStats } from "./usb.ts";
 import type { GpuBackend, VirtioGpuStats } from "./virtio-gpu.ts";
-import { attachOn, connectOn, execOn, spawnOn, ttySessions, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
+import { attachOn, connectOn, execOn, spawnOn, ttySessions, watchDefaultUser, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
 import { fetchOver } from "./http.ts";
 import { CommandTable, parseCommands, type CommandsOption, type HostCommand } from "./commands.ts";
 import { MountTable, parseMounts, snapshotMountMismatch, type FsSource, type Mount, type MountOptions, type MountsOption } from "./mounts.ts";
@@ -161,10 +161,11 @@ export interface CreateKernelOptions {
 	 * SMP): each runs in its own thread on a shared memory, so it needs a
 	 * platform that starts CPU threads (Platform.spawnCpu: Node, and browsers
 	 * where the kernel runs in a worker of a cross-origin isolated page, as
-	 * `worker: true` does). Default 1, or with `restore` the snapshot's. A UP
-	 * kernel ignores it, and so does a thread that cannot start CPUs (both
-	 * with a log line; a restore then rejects); stats().cpus says how many
-	 * it got.
+	 * `worker: true` does). Default 1, or with `restore` the snapshot's. At
+	 * most MAX_CPUS (the kernel's limit). A UP kernel ignores it, and so
+	 * does a thread that cannot start CPUs (both with a log line; a restore
+	 * then rejects); the kernel boots anyway. stats().cpus says how many it
+	 * got, and stats().cpuLimit why, when fewer than asked for.
 	 */
 	cpus?: number;
 	/**
@@ -348,7 +349,12 @@ export interface CreateKernelOptions {
 	log?: (msg: string) => void;
 	/** Download, compile and boot progress. */
 	onProgress?: (p: BootProgress) => void;
-	/** Aborts the downloads; once booted, stops the kernel (stop()). */
+	/**
+	 * Aborts the boot (the downloads, the compile and the boot until
+	 * createKernel() resolves; it then rejects with a BootError "aborted").
+	 * It has no effect on the running kernel: to stop it on abort, call
+	 * stop() from the signal's "abort" event.
+	 */
 	signal?: AbortSignal;
 	/**
 	 * Sample where guest user time goes (profile.ts; read it with
@@ -433,8 +439,14 @@ export interface WorkerOption {
 export interface InstanceStats extends KernelStats {
 	/** Milliseconds since kernel entry. */
 	uptimeMs: number;
-	/** CPUs the kernel was offered (CreateKernelOptions.cpus, or 1 for a UP kernel or where CPU threads cannot start). */
+	/**
+	 * CPUs the guest runs on: CreateKernelOptions.cpus, at most MAX_CPUS
+	 * (the kernel's limit), or 1 for a kernel without SMP or where CPU
+	 * threads cannot start (cpuLimit says which).
+	 */
 	cpus: number;
+	/** Set when the guest got fewer CPUs than CreateKernelOptions.cpus asked for: how many were asked for, and why. */
+	cpuLimit?: CpuLimit;
 	/** Milliseconds to download and compile the kernel (0 if a Module was given). */
 	compileMs: number;
 	block: BlockStats;
@@ -475,7 +487,7 @@ export interface Platform {
 	/** Start a thread running a secondary CPU of an SMP kernel (cpu.ts, runCpu()); without it the kernel gets one CPU. */
 	spawnCpu?: (init: CpuInit) => CpuEndpoint;
 	/** Why spawnCpu cannot work on the kernel's thread (browsers: no cross-origin isolation, a main thread), or undefined. */
-	whyNoCpus?: () => string | undefined;
+	whyNoCpus?: () => CpuBlocker | undefined;
 	/** A relative kernel or initrd location as an absolute URL, for the worker (Node: a path -> file: URL). */
 	absoluteUrl?: (src: string) => string | undefined;
 	/** The device kinds this platform builds from specs (devices.ts). */
@@ -1050,6 +1062,7 @@ export class KernelInstance implements KernelHandle {
 			...k.stats,
 			uptimeMs: k.bootTime ? performance.now() - k.bootTime : 0,
 			cpus: k.cpus,
+			cpuLimit: k.cpuLimit && { ...k.cpuLimit },
 			compileMs: this.#compileMs,
 			block: { ...k.block.stats },
 			jit: k.jitStatsAll(),
@@ -1201,6 +1214,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	if (opts.worker) {
 		checkWorkerOptions(platform, opts);
 		const vm = await createKernelInWorker(platform, opts, progress, glPrep?.gpu, mounts, cameraStore);
+		if (opts.distro !== undefined && vm.vsock) watchDefaultUser(vm.vsock, opts.log ?? ((m: string) => console.error(m)));
 		if (vm.serial) attachSerialBackends(vm.serial, typeof opts.serial === "object" ? opts.serial.attach : undefined, opts.log ?? ((m: string) => console.error(m)));
 		if (vm.bluetooth && typeof opts.bluetooth === "object" && opts.bluetooth.attach) attachBluetoothController(vm.bluetooth, opts.bluetooth.attach, opts.log ?? ((m: string) => console.error(m)));
 		if (vm.usb) attachUsbBackends(vm.usb, typeof opts.usb === "object" ? opts.usb.attach : undefined, opts.log ?? ((m: string) => console.error(m)));
@@ -1342,6 +1356,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	}
 	instance.attachTailscale(tailscale);
 	if (vsock) instance.attachVsock(vsock);
+	if (vsock && distro) watchDefaultUser(vsock, log);
 	instance.attachSerial(serialHost);
 	if (serialHost) attachSerialBackends(serialHost, serialOpt?.attach, log);
 	instance.attachBluetooth(btHost);
@@ -1368,14 +1383,27 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	}
 
 	const booting = kernel.boot();
+	// `signal` aborts the boot until createKernel() resolves, and has no effect after.
+	let onAbort: (() => void) | undefined;
+	const aborted = signal && new Promise<void>((resolve) => {
+		onAbort = resolve;
+		if (signal.aborted) onAbort();
+		else signal.addEventListener("abort", onAbort, { once: true });
+	});
 	try {
-		await Promise.race([startedP, booting]);
+		await Promise.race(aborted ? [startedP, booting, aborted] : [startedP, booting]);
 	} catch (e) {
 		const err = e as Error;
 		instance.stop({ code: 1, reason: err.message });
 		throw new BootError(err.name === "MemoryAllocationError" ? "memory" : "boot", err.message, { cause: e });
+	} finally {
+		if (onAbort) signal!.removeEventListener("abort", onAbort);
 	}
 	booting.catch(() => {});
+	if (signal?.aborted) {
+		instance.stop({ code: 130, reason: "aborted" });
+		throw new BootError("boot", "aborted", { cause: signal.reason });
+	}
 	// A restored guest's virtio-gpu driver read a display size this host does not know: offer the current one.
 	if (opts.restore) kernel.gpu?.displayChanged(true);
 	instance.startMounts(rest);
@@ -1387,13 +1415,5 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	instance.attachGl(startGl(glPrep, vsock, log));
 	instance.attachVk(startVk(vkPrep, vsock, log));
 	instance.attachVa(startVa(vaPrep, vsock, log, glPrep?.gpu, cameraStore));
-	if (signal) {
-		const onAbort = () => instance.stop({ code: 130, reason: "aborted" });
-		if (signal.aborted) onAbort();
-		else {
-			signal.addEventListener("abort", onAbort, { once: true });
-			void instance.exited.then(() => signal.removeEventListener("abort", onAbort));
-		}
-	}
 	return instance;
 }

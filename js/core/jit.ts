@@ -12,12 +12,16 @@
 //                                    shared memory, bit 4 the kernel's table
 //                                    is offered as env.table
 //                                    (always, here), bit 5 the engine
-//                                    compiles fixed-width SIMD (v128)
+//                                    compiles fixed-width SIMD (v128), bit 6
+//                                    its relaxed multiply-adds are fused
 //   kw_host_jit_compile(ptr, len, slot, flags) -> i32
 //                                    compile the module at ptr (it imports
 //                                    env.memory and maybe env.table, exports
 //                                    "f") and install "f"
-//                                    in table slot `slot`; 0 ok, -1 failed;
+//                                    in table slot `slot`; 0 ok, -1 failed,
+//                                    1 ok and compiles cost what they
+//                                    should, 2 ok and they are slow (kwemu
+//                                    doubles its compile threshold);
 //                                    flags bit 0: f(cpu = 0) returns at once
 //   kw_host_jit_free(slot)           put the slot's original function back
 //
@@ -175,6 +179,69 @@ export function jitSimd(): boolean {
 		return false;
 	}
 }
+/** The engine's relaxed_madd/relaxed_nmadd (f32x4, f64x2) are fused: kwemu may emit them for fused multiply-adds. */
+const CAP_FMA = 64;
+/** A probe function: lane 0 of relaxed op `op` over its three scalar parameters splatted (t: 0x7c f64, 0x7d f32). */
+function fmaBody(t: number, op: number): number[] {
+	const splat = t === 0x7c ? 0x14 : 0x13, lane = t === 0x7c ? 0x21 : 0x1f;
+	const b = [0, 0x20, 0, 0xfd, splat, 0x20, 1, 0xfd, splat, 0x20, 2, 0xfd, splat, 0xfd, op, 2, 0xfd, lane, 0, 0x0b];
+	return [b.length, ...b];
+}
+/** Exports a (f64x2.relaxed_madd), b (f64x2.relaxed_nmadd), c (f32x4.relaxed_madd), d (f32x4.relaxed_nmadd). */
+const FMA_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 15, 2, 0x60, 3, 0x7c, 0x7c, 0x7c, 1, 0x7c, 0x60, 3, 0x7d, 0x7d, 0x7d, 1, 0x7d,
+	3, 5, 4, 0, 0, 1, 1, 7, 17, 4, 1, 97, 0, 0, 1, 98, 0, 1, 1, 99, 0, 2, 1, 100, 0, 3,
+	10, 85, 4, ...fmaBody(0x7c, 0x87), ...fmaBody(0x7c, 0x88), ...fmaBody(0x7d, 0x85), ...fmaBody(0x7d, 0x86)]);
+type Fma3 = (x: number, y: number, z: number) => number;
+/**
+ * Whether this engine compiles relaxed SIMD and its multiply-adds are fused
+ * here (cap bit 6). The spec allows a separate multiply and add (V8 on an
+ * x86-64 without FMA3, Safari has no relaxed SIMD at all), so it computes
+ * x * x - y with operands whose fused result (2^-54, 2^-24) differs from the
+ * unfused one (0).
+ */
+export function jitFma(): boolean {
+	try {
+		const { a, b, c, d } = new WebAssembly.Instance(new WebAssembly.Module(FMA_PROBE)).exports as Record<string, Fma3>;
+		const x = 1 + 2 ** -27, y = 1 + 2 ** -26, fx = 1 + 2 ** -12, fy = 1 + 2 ** -11;
+		return a!(x, x, -y) === 2 ** -54 && b!(x, x, y) === -(2 ** -54) && c!(fx, fx, -fy) === 2 ** -24 && d!(fx, fx, fy) === -(2 ** -24);
+	} catch {
+		return false;
+	}
+}
+/** Tail calls between kwemu's functions and modules pay on this engine (jitTail()). */
+const CAP_TAIL = 128;
+/** Regions in module format v2 (one function per cluster of members). */
+const CAP_V2 = 256;
+/** Compiled code enters the next compiled module itself (needs CAP_TAIL). */
+const CAP_CHAIN = 512;
+/** A module whose function is `return_call 0`: engines without tail calls do not validate it. */
+const TAIL_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 18, 0, 11]);
+/**
+ * Whether tail calls pay on this engine (cap bit 7): it validates them, and
+ * it is not JavaScriptCore on a phone or in Bun. Measured with
+ * /jit-probe.html on 2026-12-01 (chaining on against off, Perl kernels):
+ * Safari 27.2 on an M4 10-16% faster on five of six and none slower; Safari
+ * 27.3 on an iPhone 2-11% faster on five but the regex kernel 13% slower
+ * (a hop costs 7.5 ns there against 3.3 on the Mac), so phones stay off.
+ */
+export function jitTail(): boolean {
+	const g = globalThis as { Bun?: unknown; navigator?: { userAgent?: string } };
+	const ua = g.navigator?.userAgent ?? "";
+	// KW_JIT_TAIL=1 or 0 (a host environment variable, or a global of the same name set before the boot:
+	// web/src/jit-probe.ts) answers instead of the engine test, to measure chaining on an engine.
+	const pin = (globalThis as { KW_JIT_TAIL?: string }).KW_JIT_TAIL ?? hostEnv("KW_JIT_TAIL");
+	if (pin === "0") return false;
+	if (pin !== "1" && (g.Bun !== undefined || (/AppleWebKit/.test(ua) && /Mobile\//.test(ua) && !/Chrome\/|Chromium\/|Edg\/|Firefox\//.test(ua)))) return false;
+	try {
+		return WebAssembly.validate(TAIL_PROBE);
+	} catch {
+		return false;
+	}
+}
+/** An environment variable of the host process, where there is one (Node, Deno, Bun). */
+function hostEnv(name: string): string | undefined {
+	return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name];
+}
 /** kw_host_jit_compile flags bit 0: f(x, 0, irqp, jl) returns 0 at once. */
 const WARM = 1;
 /** kwemu's emit buffer is 32 KiB; anything much larger is not from kwemu. */
@@ -184,6 +251,20 @@ const MAX_LOGGED = 5;
 /** Words in kwemu.Stats with -Dkwemu-stats (src/emu/kwemu.zig), and the offset of icount in struct kw_cpu. */
 const KWEMU_STATS_WORDS = 11 + 192 + 2 + 192 + 40 + 64 + 3 * 256;
 const KW_CPU_ICOUNT = 32;
+/**
+ * Compile cost (compile, instantiation and first call, in us per KiB of
+ * module over all compiles so far) from which kwemu is told that compiles
+ * are slow (kw_host_jit_compile returns 2: it doubles its compile threshold,
+ * src/emu/jitcore.zig costShift), and below which it is told they are not
+ * (1) once they were. An i7-10700K in Node 24 compiles kwemu's modules at
+ * 40-50 us/KiB; there 2^17 and 2^18 tie, and with compiles 4x as slow 2^18
+ * was 7% faster (test/app-bench.mjs, 2026-12-01). Liftoff alone costs about
+ * 53 us/KiB on a Galaxy S21, a desktop's engine about half the i7's.
+ */
+const COST_SLOW_US_PER_KIB = 68;
+const COST_NORMAL_US_PER_KIB = 54;
+/** Compiles before the cost is judged (the first ones carry the engine's warm-up). */
+const COST_MIN_COMPILES = 64;
 /** Uncollected freed modules from which every compile and free prompts a collection. */
 const RETAINED_NUDGE = 256;
 /** Uncollected freed modules at which compiles are refused until the engine catches up. */
@@ -225,7 +306,13 @@ export class JitHost {
 	#cpuOfBuf: ((buf: bigint) => bigint) | undefined;
 	/** The engine compiles SIMD (asked once, at the first kw_host_jit_caps). */
 	#simd: boolean | undefined;
+	/** Its relaxed multiply-adds are fused (asked like #simd). */
+	#fma: boolean | undefined;
+	/** The engine has cheap tail calls (asked once, like #simd). */
+	#tail: boolean | undefined;
 	#buf: number | undefined;
+	/** The compiles were judged slow (COST_SLOW_US_PER_KIB). */
+	#slow = false;
 
 	constructor(opts: JitHostOptions) {
 		this.#opts = opts;
@@ -305,7 +392,12 @@ export class JitHost {
 		}
 		const shared = typeof SharedArrayBuffer !== "undefined" && this.#opts.memory().buffer instanceof SharedArrayBuffer;
 		this.#simd ??= jitSimd();
-		return CAP_AVAILABLE | (this.#opts.memory64() ? 0 : CAP_MEM32) | (shared ? CAP_SHARED : 0) | CAP_TABLE | (this.#simd ? CAP_SIMD : 0);
+		this.#fma ??= this.#simd && jitFma();
+		this.#tail ??= jitTail();
+		// Chaining between modules (kwemu.md) unless KW_JIT_CHAIN=0; module format v2 only with KW_JIT_V2=1.
+		const v2 = hostEnv("KW_JIT_V2") === "1", chain = this.#tail && hostEnv("KW_JIT_CHAIN") !== "0";
+		return CAP_AVAILABLE | (this.#opts.memory64() ? 0 : CAP_MEM32) | (shared ? CAP_SHARED : 0) | CAP_TABLE | (this.#simd ? CAP_SIMD : 0) |
+			(this.#fma ? CAP_FMA : 0) | (this.#tail ? CAP_TAIL : 0) | (v2 ? CAP_V2 : 0) | (chain ? CAP_CHAIN : 0);
 	}
 
 	compile(ptr: bigint | number, len: bigint | number, slot: number, flags = 0): number {
@@ -345,7 +437,7 @@ export class JitHost {
 			else this.#saved.set(slot, prev);
 			st.compiled++;
 			st.bytes += n;
-			return 0;
+			return this.#cost();
 		} catch (e) {
 			st.failed++;
 			this.#warn(`compile into slot ${slot} failed: ${(e as Error)?.message ?? e}`);
@@ -358,6 +450,23 @@ export class JitHost {
 			if (st.live > st.maxLive) st.maxLive = st.live;
 			this.#publish();
 		}
+	}
+
+	/**
+	 * kw_host_jit_compile's result for a compile that worked: 0 (no opinion)
+	 * for the first COST_MIN_COMPILES, then 2 while compiles are slow, else 1
+	 * (with hysteresis, so the threshold does not flip on noise), or what
+	 * KW_JIT_COST says.
+	 */
+	#cost(): number {
+		// KW_JIT_COST=1 or 2 pins the answer (benchmarks on a loaded host).
+		const pin = hostEnv("KW_JIT_COST");
+		if (pin === "1" || pin === "2") return Number(pin);
+		const st = this.stats;
+		if (st.compiled < COST_MIN_COMPILES || st.bytes <= 0) return 0;
+		const us = (st.compileMs * 1000) / (st.bytes / 1024);
+		this.#slow = us >= (this.#slow ? COST_NORMAL_US_PER_KIB : COST_SLOW_US_PER_KIB);
+		return this.#slow ? 2 : 1;
 	}
 
 	free(slot: number): void {

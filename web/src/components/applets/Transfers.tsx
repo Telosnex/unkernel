@@ -9,10 +9,8 @@
 //   part of an install, by bytes, and the installs' bars; an empty track
 //   while none is known) and the count with more than one; shown on phones
 //   too. For NEWS_MS after one finishes, until the panel was open, a quiet
-//   tick, or red with a mark after a failure, also on phones. Then, while
-//   something finished in the last KEEP_MS, the icon alone from sm up;
-//   otherwise (and with nothing ever moved) no item at all: the clipboard's
-//   actions are reachable from the panel only while it shows.
+//   tick, or red with a mark after a failure. At rest, the icon stays
+//   visible so Send files and clipboard actions are always reachable.
 // - The panel, top to bottom: the header (the pill: N active, N recent or
 //   Idle; no Monitor or Settings, none covers this); Now: the active
 //   transfers (#tb-transfers-t-<id>: the name, the direction, the bytes and
@@ -60,7 +58,6 @@ const ID = "transfers";
 /** How long a finish is news for the bar (until the panel was open). */
 const NEWS_MS = 2 * 60_000;
 /** How long the item stays (from sm up) after the last finish. */
-const KEEP_MS = 30 * 60_000;
 /** The clipboard preview's length, characters. */
 const PREVIEW = 60;
 
@@ -83,12 +80,11 @@ function useSummary() {
 	useTick(10_000, finished.length > 0);
 	const now = Date.now();
 	const news = finished.filter((t) => t.finished! > seen && now - t.finished! < NEWS_MS);
-	const kept = finished.some((t) => now - t.finished! < KEEP_MS);
 	// An install's downloads are in its bar already.
 	const own = active.filter((t) => !t.app);
 	const shares = [...own.map(share), ...running.map((i) => i.progress)].filter((v): v is number => v != null);
 	const overall = shares.length ? shares.reduce((a, b) => a + b, 0) / shares.length : null;
-	return { list, active, finished, insts, running, news, kept, overall, busy: own.length + running.length };
+	return { list, active, finished, insts, running, news, overall, busy: own.length + running.length };
 }
 
 /** A transfer in one line (the item's tooltip). */
@@ -100,13 +96,12 @@ function line(t: Transfer): string {
 export function TransfersItem(props: AppletItemProps) {
 	const s = useSummary();
 	const busy = s.busy > 0 || s.active.length > 0;
-	if (!busy && !s.news.length && !s.kept && !props.open) return null;
 	const failed = !busy && s.news.some((t) => t.state === "failed");
 	const title = busy
 		? ["Transfers", ...s.active.filter((t) => !t.app).map(line), ...s.running.map((i) => `Installing ${i.title}${i.progress != null ? `: ${fmtPct(i.progress)}` : ""}`)].join("\n")
-		: s.news.length ? `Transfers: ${failed ? "one failed" : "done"}` : `Transfers: ${plural(s.finished.length, "recent one")}`;
+		: s.news.length ? `Transfers: ${failed ? "one failed" : "done"}` : "Transfers";
 	return (
-		<AppletButton id={ID} title={title} tone={failed ? "err" : undefined} wide={!busy && !s.news.length && !props.open} meter={busy} {...props}>
+		<AppletButton id={ID} title={title} tone={failed ? "err" : undefined} meter={busy} {...props}>
 			<TransferIcon size={ICON} />
 			{busy && <Bars values={[s.overall]} />}
 			{busy && s.busy > 1 && <Count n={s.busy} />}

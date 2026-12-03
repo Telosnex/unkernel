@@ -136,9 +136,11 @@ static int failures;
 } while (0)
 
 #ifdef __aarch64__
+#include <dirent.h>
 #include <setjmp.h>
 #include <sys/auxv.h>
 #include <linux/fb.h>
+#include <linux/fuse.h>
 #include <linux/futex.h>
 #include <poll.h>
 #include <sys/epoll.h>
@@ -1572,11 +1574,12 @@ __attribute__((naked)) static void kwt_valarm_handler(int sig)
 /*
  * Run with the state of *in: n round trips of one byte (write wfd, read
  * rfd) when rfd >= 0, else spin until *stop >= 5 or n loops; with sig set,
- * first send that signal to pid. The state is then stored to *out, and
+ * first send that signal to pid. With phase set, synchronise with the
+ * peer at stop twice while the registers are live. Then save to *out, and
  * FPCR, FPSR and TPIDR_EL0 are put back.
  */
 static void ustate_run(const struct ustate *in, struct ustate *out, long rfd, long wfd, long n,
-		       volatile int *stop, long pid, long sig)
+		       volatile int *stop, long pid, long sig, volatile int *phase)
 {
 	unsigned long fpcr = MRS(fpcr), fpsr = MRS(fpsr);
 	struct {
@@ -1586,7 +1589,8 @@ static void ustate_run(const struct ustate *in, struct ustate *out, long rfd, lo
 		volatile int *stop;
 		long pid, sig;
 		char buf[8];
-	} a = { in, out, rfd, wfd, n, stop, pid, sig, { 0 } };
+		volatile int *phase;
+	} a = { in, out, rfd, wfd, n, stop, pid, sig, { 0 }, phase };
 
 	__asm__ volatile(
 		"mov x25, %0\n\t"
@@ -1599,7 +1603,14 @@ static void ustate_run(const struct ustate *in, struct ustate *out, long rfd, lo
 		"mov x0, x22\n\tadd x1, x25, #64\n\tmov x2, #1\n\tmov x8, %2\n\tsvc #0\n\t"
 		"mov x0, x21\n\tadd x1, x25, #64\n\tmov x2, #1\n\tmov x8, %3\n\tsvc #0\n\t"
 		"sub x23, x23, #1\n\tb 2b\n"
-		"3:\tcbz x23, 4f\n\tsub x23, x23, #1\n\tldr w0, [x24]\n\tcmp w0, #5\n\tb.lo 3b\n"
+		/* With one CPU, the first arrival must be preempted to meet
+		 * the peer at phase 1, and the second must be preempted to meet
+		 * it at phase 2. Reaching phase 3 certifies both handshakes. */
+		"3:\tldr x2, [x25, #72]\n\tcbz x2, 8f\n\tmov w1, #1\n"
+		"5:\tstlr w1, [x2]\n"
+		"6:\tldar w0, [x24]\n\tcmp w0, w1\n\tb.hs 7f\n\tsubs x23, x23, #1\n\tb.ne 6b\n\tb 4f\n"
+		"7:\tadd w1, w1, #1\n\tcmp w1, #3\n\tb.lo 5b\n\tstlr w1, [x2]\n\tb 4f\n"
+		"8:\tcbz x23, 4f\n\tsub x23, x23, #1\n\tldr w0, [x24]\n\tcmp w0, #5\n\tb.lo 8b\n"
 		"4:\t" STS("x20")
 		: : "r"(&a), "i"(SYS_kill), "i"(SYS_write), "i"(SYS_read)
 		: XCLOB, "x25", VCLOB, "cc", "memory");
@@ -1607,18 +1618,24 @@ static void ustate_run(const struct ustate *in, struct ustate *out, long rfd, lo
 }
 
 /* A child that keeps its own state through n round trips or a spin; exit 0 if it kept it. */
-static int ustate_child(unsigned long seed, long rfd, long wfd, long n)
+static int ustate_child(unsigned long seed, long rfd, long wfd, long n, volatile int *phase, volatile int *peer)
 {
 	static struct ustate in __attribute__((aligned(16))), out __attribute__((aligned(16)));
-	static volatile int never;
 	struct rusage ru;
+	unsigned long one = 1;
+
+	if (phase && syscall(SYS_sched_setaffinity, 0, sizeof(one), &one))
+		return 1;
 
 	ustate_fill(&in, seed, FPCR_RMODE(seed & 3) | FPCR_FZ, FPSR_IXC | (seed & 7));
-	ustate_run(&in, &out, rfd, wfd, n, &never, 0, 0);
+	ustate_run(&in, &out, rfd, wfd, n, peer, 0, 0, phase);
 	if (ustate_diff(&in, &out))
 		return 1;
-	getrusage(RUSAGE_SELF, &ru);
-	return rfd < 0 && !ru.ru_nivcsw ? 2 : 0;
+	if (!phase)
+		return 0;
+	if (getrusage(RUSAGE_SELF, &ru))
+		return 1;
+	return *phase != 3 || !ru.ru_nivcsw ? 2 : 0;
 }
 
 static void vreg_checks(void)
@@ -1635,7 +1652,7 @@ static void vreg_checks(void)
 	kwt_vsig_want = &in;
 	kwt_vsig_frame_ok = 0;
 	memset(&out, 0, sizeof(out));
-	ustate_run(&in, &out, -1, -1, 0, &kwt_valarms, getpid(), SIGUSR2);
+	ustate_run(&in, &out, -1, -1, 0, &kwt_valarms, getpid(), SIGUSR2, NULL);
 	sigaction(SIGUSR2, &osa, NULL);
 	d = ustate_diff(&in, &out);
 	CHECK(kwt_vsig_frame_ok && !d && kwt_vsig_tpidr == in.tpidr,
@@ -1650,7 +1667,7 @@ static void vreg_checks(void)
 	kwt_valarms = 0;
 	in.tpidr ^= 1;
 	setitimer(ITIMER_REAL, &it, NULL);
-	ustate_run(&in, &out, -1, -1, 1L << 40, &kwt_valarms, 0, 0);
+	ustate_run(&in, &out, -1, -1, 1L << 40, &kwt_valarms, 0, 0, NULL);
 	setitimer(ITIMER_REAL, &off, NULL);
 	sigaction(SIGALRM, &osa, NULL);
 	d = ustate_diff(&in, &out);
@@ -1671,7 +1688,7 @@ static void vreg_checks(void)
 	}
 	a = fork();
 	if (a == 0)
-		_exit(ustate_child(2, p1[0], p2[1], 300));
+		_exit(ustate_child(2, p1[0], p2[1], 300, NULL, NULL));
 	b = fork();
 	if (b == 0) {
 		/* the other end: read first, so the two alternate */
@@ -1679,25 +1696,28 @@ static void vreg_checks(void)
 
 		if (read(p2[0], &c, 1) != 1 || write(p1[1], &c, 1) != 1)
 			_exit(3);
-		_exit(ustate_child(3, p2[0], p1[1], 299));
+		_exit(ustate_child(3, p2[0], p1[1], 299, NULL, NULL));
 	}
 	waitpid(a, &st1, 0);
 	waitpid(b, &st2, 0);
 	close(p1[0]), close(p1[1]), close(p2[0]), close(p2[1]);
 
-	unsigned long one = 1;
+	volatile int *phase = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (phase == MAP_FAILED) {
+		CHECK(0, "vregs: shared spin phases");
+		return;
+	}
 	a = fork();
-	if (a == 0) {
-		syscall(SYS_sched_setaffinity, 0, sizeof(one), &one);
-		_exit(ustate_child(4, -1, -1, 6000000));
-	}
+	if (a == 0)
+		_exit(ustate_child(4, -1, -1, 1L << 28, phase, phase + 1));
 	b = fork();
-	if (b == 0) {
-		syscall(SYS_sched_setaffinity, 0, sizeof(one), &one);
-		_exit(ustate_child(5, -1, -1, 6000000));
-	}
-	waitpid(a, &st3, 0);
-	waitpid(b, &st4, 0);
+	if (b == 0)
+		_exit(ustate_child(5, -1, -1, 1L << 28, phase + 1, phase));
+	if (a > 0)
+		waitpid(a, &st3, 0);
+	if (b > 0)
+		waitpid(b, &st4, 0);
+	munmap((void *)phase, 4096);
 #define ST_OK(s) (WIFEXITED(s) && !WEXITSTATUS(s))
 	CHECK(ST_OK(st1) && ST_OK(st2) && ST_OK(st3) && ST_OK(st4),
 	      "vregs: two processes with their own V0..V31, FPCR, FPSR, TPIDR_EL0: 300 pipe round trips %s/%s, "
@@ -2983,6 +3003,208 @@ static void ninep_checks(void)
 		close(fd);
 	buf[n > 0 ? n : 0] = 0;
 	CHECK(strstr(buf, "\t9p\n") != NULL, "9p: file system type %s", strstr(buf, "\t9p\n") ? "registered" : "MISSING from /proc/filesystems");
+}
+
+/* More than a page of records, so the guest must continue at the right offset. */
+#define FUSE_TEST_ENTRIES 256
+
+/*
+ * The largest READDIR(PLUS) size the kernel asked for, set by the daemon in
+ * shared memory. VMALLOC_FLAT can map only one page for sure, so a larger
+ * request means the kernel could fail with ENOMEM, even when the pages it
+ * got this time happened to be contiguous.
+ */
+static uint32_t *fuse_test_max_size;
+
+static void fuse_test_serve(int fd, int plus)
+{
+	union {
+		struct fuse_in_header hdr;
+		char bytes[FUSE_MIN_READ_BUFFER];
+	} req;
+	struct {
+		struct fuse_out_header hdr;
+		union {
+			struct fuse_init_out init;
+			struct fuse_attr_out attr;
+			struct fuse_open_out open;
+			struct fuse_direntplus align;
+			char bytes[32768];
+		} data;
+	} reply;
+
+	while (read(fd, req.bytes, sizeof(req.bytes)) >= (ssize_t)sizeof(req.hdr)) {
+		size_t size = 0;
+		int error = 0;
+
+		switch (req.hdr.opcode) {
+		case FUSE_INIT:
+			reply.data.init = (struct fuse_init_out){
+				.major = FUSE_KERNEL_VERSION, .minor = 31,
+				.flags = FUSE_MAX_PAGES | (plus ? FUSE_DO_READDIRPLUS : 0),
+				.max_pages = 32, .max_write = 4096,
+			};
+			size = sizeof(reply.data.init);
+			break;
+		case FUSE_GETATTR:
+			reply.data.attr = (struct fuse_attr_out){
+				.attr = { .ino = FUSE_ROOT_ID, .mode = S_IFDIR | 0755, .nlink = 2 },
+			};
+			size = sizeof(reply.data.attr);
+			break;
+		case FUSE_OPENDIR:
+			reply.data.open = (struct fuse_open_out){};
+			size = sizeof(reply.data.open);
+			break;
+		case FUSE_READDIR:
+		case FUSE_READDIRPLUS: {
+			struct fuse_read_in in;
+			size_t start = plus ? FUSE_NAME_OFFSET_DIRENTPLUS : FUSE_NAME_OFFSET;
+
+			if (req.hdr.opcode != (plus ? FUSE_READDIRPLUS : FUSE_READDIR)) {
+				error = -EIO;
+				break;
+			}
+			memcpy(&in, req.bytes + sizeof(req.hdr), sizeof(in));
+			if (in.size > *fuse_test_max_size)
+				*fuse_test_max_size = in.size;
+			for (uint64_t i = in.offset; i < FUSE_TEST_ENTRIES; i++) {
+				char name[16];
+				size_t len = snprintf(name, sizeof(name), "entry-%03u", (unsigned int)i);
+				size_t reclen = FUSE_DIRENT_ALIGN(start + len);
+				char *record = reply.data.bytes + size;
+				struct fuse_dirent *entry = (struct fuse_dirent *)(record + start - FUSE_NAME_OFFSET);
+
+				if (size + reclen > in.size || size + reclen > sizeof(reply.data.bytes))
+					break;
+				memset(record, 0, reclen);
+				entry->ino = i + 2;
+				entry->off = i + 1;
+				entry->type = DT_REG;
+				entry->namelen = len;
+				memcpy(entry->name, name, len);
+				size += reclen;
+			}
+			break;
+		}
+		case FUSE_FORGET:
+		case FUSE_BATCH_FORGET:
+			continue;
+		case FUSE_RELEASEDIR:
+		case FUSE_DESTROY:
+			break;
+		default:
+			error = -ENOSYS;
+			break;
+		}
+		reply.hdr = (struct fuse_out_header){
+			.len = sizeof(reply.hdr) + size, .error = error, .unique = req.hdr.unique,
+		};
+		if (write(fd, &reply, reply.hdr.len) != (ssize_t)reply.hdr.len)
+			break;
+	}
+}
+
+static void fuse_test_list(const char *path, size_t count, int plus)
+{
+	union {
+		struct linux_dirent64 {
+			uint64_t ino;
+			int64_t off;
+			unsigned short reclen;
+			unsigned char type;
+			char name[];
+		} align;
+		char bytes[32768];
+	} buf;
+	unsigned int seen = 0;
+	int fd = open(path, O_RDONLY | O_DIRECTORY);
+	int err = fd < 0 ? errno : 0;
+
+	while (!err) {
+		ssize_t n = syscall(SYS_getdents64, fd, buf.bytes, count);
+
+		if (n <= 0) {
+			err = n < 0 ? errno : 0;
+			break;
+		}
+		for (size_t pos = 0; pos < (size_t)n;) {
+			struct linux_dirent64 *entry = (struct linux_dirent64 *)(buf.bytes + pos);
+			char expected[16];
+
+			snprintf(expected, sizeof(expected), "entry-%03u", seen);
+			if (strcmp(entry->name, expected) || entry->off != seen + 1) {
+				err = EIO;
+				break;
+			}
+			seen++;
+			pos += entry->reclen;
+		}
+	}
+	if (fd >= 0)
+		close(fd);
+	CHECK(!err && seen == FUSE_TEST_ENTRIES, "fuse: %s with a %zu-byte buffer: %u entries, %s",
+	      plus ? "readdirplus" : "readdir", count, seen, strerror(err));
+}
+
+static void fuse_checks(void)
+{
+	char path[] = "/tmp/kwfuse-XXXXXX";
+	char node[sizeof(path) + sizeof("/dev")], opts[96];
+
+	fuse_test_max_size = mmap(NULL, sizeof(*fuse_test_max_size), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (fuse_test_max_size == MAP_FAILED) {
+		CHECK(0, "fuse: mmap: %s", strerror(errno));
+		return;
+	}
+	if (!mkdtemp(path)) {
+		CHECK(0, "fuse: mkdtemp: %s", strerror(errno));
+		munmap(fuse_test_max_size, sizeof(*fuse_test_max_size));
+		return;
+	}
+	snprintf(node, sizeof(node), "%s/dev", path);
+	for (int plus = 0; plus <= 1; plus++) {
+		int fd = open("/dev/fuse", O_RDWR);
+		pid_t daemon;
+
+		if (fd < 0 && errno == ENOENT && !mknod(node, S_IFCHR | 0600, makedev(10, 229))) {
+			fd = open(node, O_RDWR);
+			unlink(node);
+		}
+		if (fd < 0) {
+			CHECK(0, "fuse: open device: %s", strerror(errno));
+			break;
+		}
+		snprintf(opts, sizeof(opts), "fd=%d,rootmode=40000,user_id=0,group_id=0", fd);
+		if (mount("kwtest", path, "fuse", 0, opts)) {
+			CHECK(0, "fuse: mount: %s", strerror(errno));
+			close(fd);
+			break;
+		}
+		*fuse_test_max_size = 0;
+		daemon = fork();
+		if (!daemon) {
+			fuse_test_serve(fd, plus);
+			_exit(0);
+		}
+		close(fd);
+		if (daemon > 0) {
+			fuse_test_list(path, 4096, plus);
+			fuse_test_list(path, 32768, plus);
+			CHECK(*fuse_test_max_size == (uint32_t)getpagesize(), "fuse: %s request size %u (expect one page, %d)",
+			      plus ? "readdirplus" : "readdir", *fuse_test_max_size, getpagesize());
+		} else {
+			CHECK(0, "fuse: fork: %s", strerror(errno));
+		}
+		if (umount2(path, MNT_DETACH))
+			CHECK(0, "fuse: unmount: %s", strerror(errno));
+		if (daemon > 0) {
+			kill(daemon, SIGKILL);
+			waitpid(daemon, NULL, 0);
+		}
+	}
+	rmdir(path);
+	munmap(fuse_test_max_size, sizeof(*fuse_test_max_size));
 }
 
 /*
@@ -4837,6 +5059,10 @@ int main(int argc, char **argv)
 	 */
 	if (getpid() == 1)
 		mkdir("/tmp", 01777);
+	if (argc > 1 && !strcmp(argv[1], "fuse")) {
+		fuse_checks();
+		goto done;
+	}
 	/* Only the SMP checks (`rdinit=/usr/bin/kwtest -- smp` repeats them faster). */
 	if (argc > 1 && !strcmp(argv[1], "smp")) {
 		mkdir("/proc", 0555);
@@ -4967,6 +5193,7 @@ int main(int argc, char **argv)
 	input_handler_checks();
 	vsock_checks();
 	ninep_checks();
+	fuse_checks();
 	camera_checks();
 	shm_checks();
 	fb_checks();

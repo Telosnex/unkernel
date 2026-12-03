@@ -34,7 +34,7 @@
 //   the microphone's or the camera's glyph with a dot while the guest uses
 //   it, then also under sm); Bluetooth (#tb-bt, Bluetooth.tsx), the serial ports (#tb-serial,
 //   Serial.tsx) and USB (#tb-usb, Usb.tsx); the transfers (#tb-transfers,
-//   Transfers.tsx: only while one runs or finished lately). An applet's item may show
+//   Transfers.tsx). An applet's item may show
 //   nothing (it has nothing to say). Its panel (#tb-<id>-panel: the header
 //   with the state and the Monitor and Settings icon buttons, the applet's
 //   content, its actions) opens as the Control Center's does (below). The resource items' figures are stats.ts's

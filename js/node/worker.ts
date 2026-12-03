@@ -6,15 +6,15 @@
 // From source, Node starts the worker from worker-entry.ts itself. `pnpm
 // build` (build.config.ts) bundles worker-entry.ts into one minified ES
 // module and replaces the URL of worker-entry.ts below (the expression
-// must appear exactly once in this file) with that code as a string literal, so the published package has
-// no worker file to find and nothing for a downstream bundler to resolve.
+// must appear exactly once in this file) with a data: URL of that code,
+// so the published package has no worker file to find and nothing for a
+// downstream bundler to resolve.
 
 import { Worker } from "node:worker_threads";
 import type { WorkerEndpoint } from "../core/worker-protocol.ts";
 
 export function spawnNodeWorker(): WorkerEndpoint {
-	const entry: URL | string = new URL("./worker-entry.ts", import.meta.url);
-	const w = typeof entry === "string" ? new Worker(entry, { eval: true }) : new Worker(entry);
+	const w = new Worker(new URL("./worker-entry.ts", import.meta.url));
 	return {
 		post: (msg, transfer) => w.postMessage(msg, transfer),
 		listen(h) {

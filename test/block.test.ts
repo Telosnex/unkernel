@@ -17,7 +17,7 @@ import { CowDisk, HttpBase, SparseBase, ZeroBase, type BlockDevice, type DiskBas
 import { snapshotDiskMismatch } from "../js/core/snapshot.ts";
 import { decodeKwsparse, encodeKwsparse, readKwsparse } from "../js/core/kwsparse.ts";
 import { IRQ_SYNC, Kernel } from "../js/core/kernel.ts";
-import { FileDisk, createImageFromKwsparse } from "../js/node/disk.ts";
+import { FileBase, FileDisk, createImageFromKwsparse } from "../js/node/disk.ts";
 
 const B = 4096;
 
@@ -266,6 +266,22 @@ test("flushes are chained: an empty flush waits for the save in flight", async (
 	assert.ok(f1done && f2done);
 });
 
+test("discard survives replacement of a block during its first save", async () => {
+	const { d, store } = await openDisk();
+	await wr(d, 0, fill(1));
+	store.holdSaves = true;
+	const seal = d.snapshotSeal(); // takes the block synchronously
+	await wr(d, 0, fill(2));
+	await d.discard(0, B);
+	store.holdSaves = false;
+	store.releaseSave();
+	await seal.done;
+	assert.equal((await rd(d, 0, B))[0], 0);
+	await d.flush();
+	const reopened = await new CowDisk(d.base, { store }).open();
+	assert.deepEqual(await rd(reopened, 0, B), fill(0));
+});
+
 test("a block written during its save keeps the newer data (frozen buffers)", async () => {
 	const { d, store } = await openDisk();
 	await wr(d, 0, fill(1));
@@ -346,6 +362,11 @@ test("kwsparse round trip (zero blocks dropped, gzip, validation)", async () => 
 	bad[0] = 0;
 	assert.throws(() => decodeKwsparse(bad), /magic/);
 	assert.throws(() => decodeKwsparse(raw.subarray(0, raw.length - 1)), /expected/);
+	const oversized = raw.slice();
+	new DataView(oversized.buffer).setBigUint64(8, (1n << 53n) + 1n, true);
+	assert.throws(() => decodeKwsparse(oversized), /image size/);
+	assert.throws(() => encodeKwsparse({ size: -1, blocks: [] }), /image size/);
+	assert.throws(() => encodeKwsparse({ size: B, blockSize: 2 ** 32 + B, blocks: [] }), /block size/);
 	assert.throws(() => encodeKwsparse({ size: 2 * B, blocks: [[5, rnd(1)]] }), /bad block index/);
 	const base = SparseBase.fromKwsparse(img);
 	assert.deepEqual(base.read(7 * B, B), rnd(7));
@@ -415,6 +436,32 @@ test("FileDisk: sizes of 4 GiB and more, flush counting; createImageFromKwsparse
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("sparse image import and file-backed reads finish short transfers", async (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-short-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const file = path.join(dir, "disk.img");
+	const data = fill(5);
+	const tpl = encodeKwsparse({ size: 2 * B, blocks: [[1, data]] });
+	const write = fs.writeSync;
+	t.mock.method(fs, "writeSync", (fd: number, buf: Uint8Array, at: number, len: number, pos: number) =>
+		write(fd, buf, at, Math.min(509, len), pos));
+	await createImageFromKwsparse(file, tpl);
+	assert.deepEqual(fs.readFileSync(file).subarray(B), Buffer.from(data));
+	const read = fs.readSync;
+	t.mock.method(fs, "readSync", (fd: number, buf: Uint8Array, at: number, len: number, pos: number) =>
+		read(fd, buf, at, Math.min(509, len), pos));
+	const base = new FileBase(file);
+	try {
+		assert.deepEqual(base.read(B, B), data);
+	} finally {
+		base.close();
+	}
+	t.mock.method(fs, "writeSync", () => 0);
+	const stalled = path.join(dir, "stalled.img");
+	await assert.rejects(createImageFromKwsparse(stalled, tpl), /no progress/);
+	assert.equal(fs.existsSync(stalled), false);
 });
 
 // ---------------------------------------------------------------------------

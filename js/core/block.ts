@@ -791,8 +791,8 @@ export class CowDisk implements BlockDevice {
 	/** Block b becomes all zeros. */
 	#zero(b: number): void {
 		this.#dropAhead(b);
-		const cur = this.mem.get(b);
-		if (this.base.zero && !this.stored.has(b) && !(cur && this.frozen.has(cur))) {
+		// An earlier version of a resident block may still be on its way to the store.
+		if (this.base.zero && !this.stored.has(b) && !(this.saving && this.mem.has(b))) {
 			// Already zeros in the base and not being saved: nothing to store or delete.
 			this.mem.delete(b);
 			this.dirty.delete(b);
