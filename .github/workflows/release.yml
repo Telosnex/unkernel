@@ -388,6 +388,7 @@ jobs:
           pnpm test:tty
           pnpm test:http
           pnpm test:9p
+          pnpm test:jit
       # The base bundle with each image (createKernel({ distro })): boot,
       # the root overlay on a data disk, snapshots.
       - name: Distro tests

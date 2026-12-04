@@ -390,7 +390,10 @@ export class JitHost {
 			this.#warn("the kernel exports no __indirect_function_table; JIT off");
 			return 0;
 		}
-		const shared = typeof SharedArrayBuffer !== "undefined" && this.#opts.memory().buffer instanceof SharedArrayBuffer;
+		// Not `instanceof SharedArrayBuffer`: a page that is not cross-origin
+		// isolated has no SharedArrayBuffer global, yet the SMP kernel's
+		// memory, which then runs on one CPU, is still shared.
+		const shared = !(this.#opts.memory().buffer instanceof ArrayBuffer);
 		this.#simd ??= jitSimd();
 		this.#fma ??= this.#simd && jitFma();
 		this.#tail ??= jitTail();
