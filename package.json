@@ -59,6 +59,7 @@
     "test:http": "node --test test/http.test.ts",
     "test:ws": "node --test test/ws.test.ts",
     "test:jit": "node --test test/jit.test.ts",
+    "test:host-yield": "node --test test/host-yield.test.ts",
     "test:kpatch": "node --test test/kpatch.test.ts",
     "test:profile": "node --test test/profile.test.ts",
     "test:wasi": "node test/wasi-node.ts",
