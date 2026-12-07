@@ -331,7 +331,9 @@ Node's `node:wasi`.
   Otherwise a loop of cheap syscalls never sees a timer tick and is never
   preempted (apt busy-polls dpkg's status pipe with `pselect()` after EOF,
   and dpkg would never run again).
-- While user code is busy, the kernel yields to the host every 20 ms.
+- While user code is busy, or while a task loops in the kernel
+  (`kw_cond_resched_poll()`, on UP and on CPU 0 of SMP), the kernel yields
+  to the host at most every 20 ms.
   After idle and after a yield it sets the console bit itself when stdin is
   readable, for hosts that never write `wasm_host_irqs`.
 - Every slice end reads the monotonic clock (`clock_time_get`) before

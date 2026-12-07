@@ -393,6 +393,10 @@ jobs:
       # the root overlay on a data disk, snapshots.
       - name: Distro tests
         run: pnpm test:distro
+      # A task stalled in a kernel loop (GFP_NOFS direct reclaim) must still
+      # yield to the host so console input and vm.exec() get through (TEL-3214).
+      - name: Host-yield tests
+        run: pnpm test:host-yield
 
       - name: Build the package
         env:
