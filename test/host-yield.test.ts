@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 the unkernel contributors
-// The host keeps control while a task loops inside the kernel (TEL-3214).
+// The host keeps control while a task loops inside the kernel.
 // On the UP kernel without shared memory (worker mode with messages: a page
 // that is not cross-origin isolated, the CLI's --worker=messages), console
 // input, vsock and block reads reach the guest only when the kernel yields
@@ -13,24 +13,26 @@
 // host's input waits as long as the stall does, and nothing in the guest
 // can start the OOM killer.
 //
-// The guest: Debian in 192 MiB, perl growing a string 64 KiB at a time and
-// reading every file over 256 KiB under /usr between (its page cache is all
-// the guest can reclaim, so the decompression's allocations meet the end of
-// memory). The kernel's "page allocation stall for 10 secs" (mode GFP_NOFS)
-// shows the stall; then the console must echo a key within a few seconds,
-// and a command from the host (vm.exec, over vsock) must get through: its
-// fork allocates with GFP_KERNEL, so the OOM killer ends perl (status 137).
+// The guest: Debian in 192 MiB; after dropping boot page cache, perl opens
+// large compressed files under /usr with POSIX_FADV_RANDOM (so each 4 KiB
+// read allocates a single __GFP_FS page-cache page while zstd pcluster
+// decompression allocates its bounce pages with GFP_NOFS), fills anonymous
+// memory down to near /proc/zoneinfo's min watermark, and then alternates
+// 64 random-offset 4 KiB reads with a single 4 KiB anonymous allocation.
+// The kernel's "page allocation stall for 10 secs" (mode GFP_NOFS) shows
+// the stall; then the console must echo a key within a few seconds, and a
+// command from the host (vm.exec, over vsock) must get through: its fork
+// allocates with GFP_KERNEL, so the OOM killer ends perl (status 137).
 // The same with shared memory is the control: the guest stalls the same
 // way, but input arrives while the kernel runs (an echo in about 11 ms, the
-// OOM kill about 10 ms after the command; 2026-12-06). On the SMP kernel
+// OOM kill about 10 ms after the command; 2026-12-07). On the SMP kernel
 // with messages, CPU 0 takes the host's messages: perl pinned there stalls
 // them too (pinned to CPU 1 they arrive), which a fix for the UP kernel
 // alone leaves.
 //
-// perl does not stall every time: an allocation that may enter a file
-// system (GFP_KERNEL) sometimes meets the end of memory first, and the OOM
-// killer ends perl at once (in about 3 s); the test starts it again, up to
-// TRIES times (two to five were needed, 2026-12-06).
+// A GFP_KERNEL allocation occasionally meets the end of memory on try 1
+// before the GFP_NOFS path (about 4 s); the test retries up to TRIES times
+// (1-2 tries across 33/33 cases in 11 runs, 2026-12-07).
 //
 //   node --test test/host-yield.test.ts
 //   UNKERNEL_TEST_KERNEL=path ...         # another bundle instead of the bundled kernel
@@ -57,10 +59,31 @@ const MEMORY_MIB = 192;
 const ECHO_DEADLINE_MS = 5000;
 /** From the host's command to the OOM killer's kill. */
 const OOM_DEADLINE_MS = 20000;
-/** Tries at the stall (above). */
-const TRIES = 10;
-const HOG = String.raw`perl -e '@f = split /\n/, ` + "`find /usr -xdev -type f -size +256k`" +
-	String.raw`; while (1) { for $f (@f) { $x .= "a" x 65536; open my $h, "<", $f or next; 1 while read $h, $b, 1<<20 } }'; echo hog-status=$?`;
+/** Safety-net retries if a GFP_KERNEL allocation happens to hit OOM before erofs's GFP_NOFS path. */
+const TRIES = 5;
+/**
+ * Drive the guest reliably into erofs's GFP_NOFS zstd decompression stall:
+ * 1. Open large compressed files under /usr with POSIX_FADV_RANDOM (arm64
+ *    fadvise64 = 223, advice = 1) so each 4 KiB sysread allocates only a
+ *    single __GFP_FS page-cache page while z_erofs_stream_switch_bufs()
+ *    allocates the rest of the zstd pcluster with GFP_NOFS.
+ * 2. Fill anonymous memory down to near /proc/zoneinfo's min watermark
+ *    (which includes any watermark boost), then alternate 64 random-offset
+ *    4 KiB reads with a single 4 KiB anonymous allocation.
+ */
+const HOG =
+	String.raw`perl -e '` +
+	String.raw`@f = map { open my $h, "<", $_ ? do { syscall(223, fileno($h), 0, 0, 1); $h } : () } ` +
+	String.raw`grep { -f $_ && -s $_ > 262144 } ("/usr/bin/dpkg", glob("/usr/lib/aarch64-linux-gnu/*.so*")); ` +
+	String.raw`$b = "y" x 4096; ` +
+	String.raw`sub zi { open my $z, "<", "/proc/zoneinfo"; my ($fr,$mn)=(0,0); ` +
+	String.raw`while (<$z>) { $fr=$1 if /^\s+pages free\s+(\d+)/; $mn=$1 if /^\s+min\s+(\d+)/; } ($fr,$mn) } ` +
+	String.raw`while (1) { my ($fr,$mn) = zi(); last if $fr <= $mn + 1500; push @a, "x" x 1048576; } ` +
+	String.raw`while (1) { my ($fr,$mn) = zi(); last if $fr <= $mn + 128; push @a, "x" x 65536; } ` +
+	String.raw`my ($fi, $off) = (0, 0); ` +
+	String.raw`for (;;) { for (1..64) { my $h = $f[$fi % @f]; seek $h, $off, 0; ` +
+	String.raw`if (!sysread($h, $b, 4096)) { $fi++; $off = 0; } else { $off += 131072; } } push @a, "x" x 4096; }` +
+	String.raw`'; echo hog-status=$?`;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -102,6 +125,9 @@ for (const { name, shared, cpus, pin } of CASES) test(`${name}: in a GFP_NOFS al
 	const tail = () => text.split("\n").filter((l) => !/^\s*(\[[ \d.]+\]\s+)?at /.test(l)).slice(-25).join("\n");
 	assert.ok(await until(PROMPT, 0, 120000), `no prompt; console tail:\n${tail()}`);
 
+	// Drop boot page cache so the fine loop reaches the watermark immediately.
+	await vm.exec("sh", ["-c", "echo 3 > /proc/sys/vm/drop_caches"], { user: "root", timeout: 10000 });
+
 	// Into the stall: the kernel's report of it, else perl killed before it (try again).
 	let at = 0;
 	for (let i = 0; ; i++) {
@@ -124,10 +150,10 @@ for (const { name, shared, cpus, pin } of CASES) test(`${name}: in a GFP_NOFS al
 	// (a) Console input reaches the guest: the tty echoes it (the kernel's n_tty, no allocation).
 	const mark = text.length;
 	const sent = Date.now();
-	vm.write("ping-tel3214");
-	const echoed = await until(/ping-tel3214/, mark, ECHO_DEADLINE_MS);
+	vm.write("ping-host-yield");
+	const echoed = await until(/ping-host-yield/, mark, ECHO_DEADLINE_MS);
 	t.diagnostic(echoed ? `echo after ${Date.now() - sent} ms` : `no echo in ${Date.now() - sent} ms`);
-	if (!echoed) failures.push(`the console did not echo a key within ${ECHO_DEADLINE_MS} ms of a GFP_NOFS allocation stall: the kernel never yielded to the host (TEL-3214)`);
+	if (!echoed) failures.push(`the console did not echo a key within ${ECHO_DEADLINE_MS} ms of a GFP_NOFS allocation stall: the kernel never yielded to the host`);
 	vm.write("\x15"); // ^U: the shell must not run it later
 
 	// (b) A command from the host gets through and its allocations start the OOM killer.
@@ -135,7 +161,7 @@ for (const { name, shared, cpus, pin } of CASES) test(`${name}: in a GFP_NOFS al
 	const exec = vm.exec("true", [], { user: "root", timeout: OOM_DEADLINE_MS }).catch((e: unknown) => e);
 	const killed = await until(/Out of memory: Killed process \d+ \(perl\)/, at, OOM_DEADLINE_MS);
 	t.diagnostic(killed ? `OOM kill ${Date.now() - ran} ms after the command` : `no OOM kill in ${Date.now() - ran} ms`);
-	if (!killed) failures.push(`no OOM kill within ${OOM_DEADLINE_MS} ms of a host command in the stall (TEL-3214)`);
+	if (!killed) failures.push(`no OOM kill within ${OOM_DEADLINE_MS} ms of a host command in the stall`);
 	assert.deepEqual(failures, [], `console tail:\n${tail()}`);
 	assert.ok(await until(/hog-status=137/, at, 10000), `perl did not end with SIGKILL; console tail:\n${tail()}`);
 	const r = await exec;
