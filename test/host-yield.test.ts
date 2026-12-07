@@ -16,9 +16,8 @@
 // The guest: Debian in 192 MiB; after dropping boot page cache, perl opens
 // large compressed files under /usr with POSIX_FADV_RANDOM (so each 4 KiB
 // read allocates a single __GFP_FS page-cache page while zstd pcluster
-// decompression allocates its bounce pages with GFP_NOFS), fills anonymous
-// memory down to near /proc/zoneinfo's min watermark, and then alternates
-// 64 random-offset 4 KiB reads with a single 4 KiB anonymous allocation.
+// decompression allocates its bounce pages with GFP_NOFS), then alternates
+// 64 random-offset 4 KiB reads with a small anonymous allocation.
 // The kernel's "page allocation stall for 10 secs" (mode GFP_NOFS) shows
 // the stall; then the console must echo a key within a few seconds, and a
 // command from the host (vm.exec, over vsock) must get through: its fork
@@ -30,9 +29,8 @@
 // them too (pinned to CPU 1 they arrive), which a fix for the UP kernel
 // alone leaves.
 //
-// A GFP_KERNEL allocation occasionally meets the end of memory on try 1
-// before the GFP_NOFS path (about 4 s); the test retries up to TRIES times
-// (1-2 tries across 33/33 cases in 11 runs, 2026-12-07).
+// If a GFP_KERNEL allocation kills perl before the GFP_NOFS stall, the
+// test retries up to TRIES times.
 //
 //   node --test test/host-yield.test.ts
 //   UNKERNEL_TEST_KERNEL=path ...         # another bundle instead of the bundled kernel
@@ -67,22 +65,25 @@ const TRIES = 5;
  *    fadvise64 = 223, advice = 1) so each 4 KiB sysread allocates only a
  *    single __GFP_FS page-cache page while z_erofs_stream_switch_bufs()
  *    allocates the rest of the zstd pcluster with GFP_NOFS.
- * 2. Fill anonymous memory down to near /proc/zoneinfo's min watermark
- *    (which includes any watermark boost), then alternate 64 random-offset
- *    4 KiB reads with a single 4 KiB anonymous allocation.
+ * 2. On UP, disable watermark boosting (which can trigger an early OOM
+ *    kill) and fill memory to within 400 KiB of zone Normal's min watermark.
+ *    Alternate 64 random-offset 4 KiB reads with a 1 KiB allocation on UP,
+ *    or a 4 KiB allocation on SMP (no pre-fill).
  */
-const HOG =
+const hog = (up: boolean) =>
 	String.raw`perl -e '` +
 	String.raw`@f = map { open my $h, "<", $_ ? do { syscall(223, fileno($h), 0, 0, 1); $h } : () } ` +
 	String.raw`grep { -f $_ && -s $_ > 262144 } ("/usr/bin/dpkg", glob("/usr/lib/aarch64-linux-gnu/*.so*")); ` +
 	String.raw`$b = "y" x 4096; ` +
-	String.raw`sub zi { open my $z, "<", "/proc/zoneinfo"; my ($fr,$mn)=(0,0); ` +
-	String.raw`while (<$z>) { $fr=$1 if /^\s+pages free\s+(\d+)/; $mn=$1 if /^\s+min\s+(\d+)/; } ($fr,$mn) } ` +
-	String.raw`while (1) { my ($fr,$mn) = zi(); last if $fr <= $mn + 1500; push @a, "x" x 1048576; } ` +
-	String.raw`while (1) { my ($fr,$mn) = zi(); last if $fr <= $mn + 128; push @a, "x" x 65536; } ` +
+	(up
+		? String.raw`sub zi { open my $z, "<", "/proc/zoneinfo"; local $/; my ($n) = grep { /^Normal\b/ } split /^Node\s+\d+,\s+zone\s+/m, <$z>; ` +
+			String.raw`my ($fr) = $n =~ /^\s+pages free\s+(\d+)/m; my ($mn) = $n =~ /^\s+min\s+(\d+)/m; ($fr,$mn) } ` +
+			String.raw`while (1) { my ($fr,$mn) = zi(); last if $fr <= $mn + 1500; push @a, "x" x 1048576; } ` +
+			String.raw`while (1) { my ($fr,$mn) = zi(); last if $fr <= $mn + 100; push @a, "x" x 65536; } `
+		: "") +
 	String.raw`my ($fi, $off) = (0, 0); ` +
 	String.raw`for (;;) { for (1..64) { my $h = $f[$fi % @f]; seek $h, $off, 0; ` +
-	String.raw`if (!sysread($h, $b, 4096)) { $fi++; $off = 0; } else { $off += 131072; } } push @a, "x" x 4096; }` +
+	String.raw`if (!sysread($h, $b, 4096)) { $fi++; $off = 0; } else { $off += 131072; } } push @a, "x" x ${up ? 1024 : 4096}; }` +
 	String.raw`'; echo hog-status=$?`;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -125,14 +126,15 @@ for (const { name, shared, cpus, pin } of CASES) test(`${name}: in a GFP_NOFS al
 	const tail = () => text.split("\n").filter((l) => !/^\s*(\[[ \d.]+\]\s+)?at /.test(l)).slice(-25).join("\n");
 	assert.ok(await until(PROMPT, 0, 120000), `no prompt; console tail:\n${tail()}`);
 
-	// Drop boot page cache so the fine loop reaches the watermark immediately.
-	await vm.exec("sh", ["-c", "echo 3 > /proc/sys/vm/drop_caches"], { user: "root", timeout: 10000 });
+	// Drop boot page cache; on UP keep decompression from raising the min watermark.
+	const dropCaches = "echo 3 > /proc/sys/vm/drop_caches";
+	await vm.exec("sh", ["-c", cpus === 1 ? `echo 0 > /proc/sys/vm/watermark_boost_factor && ${dropCaches}` : dropCaches], { user: "root", timeout: 10000 });
 
 	// Into the stall: the kernel's report of it, else perl killed before it (try again).
 	let at = 0;
 	for (let i = 0; ; i++) {
 		at = text.length;
-		vm.write(pin + HOG + "\n");
+		vm.write(pin + hog(cpus === 1) + "\n");
 		const m = await until(/page allocation stall for \d+ secs: order:\d+, mode:\S+|hog-status=(\d+)/, at, 60000);
 		assert.ok(m, `neither a stall nor an end in 60 s; console tail:\n${tail()}`);
 		if (!m[0].startsWith("hog-status")) {
