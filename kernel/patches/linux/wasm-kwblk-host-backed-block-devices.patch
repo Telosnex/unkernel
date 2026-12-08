@@ -19,21 +19,29 @@ exits and in the idle loop, which the host wakes.
 Read, write, flush (when the host reports a volatile cache), discard
 and write-zeroes (when the host supports them).
 
-On SMP the host's block imports answer on CPU 0 alone, and its interrupt
+On SMP the host's block imports answer on CPU 0, and its interrupt
 arrives there, while blk-mq calls ->queue_rq() on the submitting CPU in
 atomic context. A request started on another CPU waits in a list
 and raises the block interrupt on CPU 0, whose handler submits the
 waiting requests in order before it reaps; CPU 0 submits its own
-directly, behind any that wait. Every request is thus submitted and
+directly, behind any that wait. Those requests are thus submitted and
 ended on CPU 0, and blk_mq_end_request() there wakes the submitter
 wherever it sleeps.
 
+The exception is a disk the host marks KWBLK_F_ANY_CPU: its content
+cannot change and every CPU's host can read it (a read-only image file
+under Node). Its reads are submitted on the CPU that started them,
+whose host finishes them at once or answers KWBLK_SUBMIT_DEFER, and
+then they go to CPU 0 as above. A snapshot may be restored into a host
+that does not serve them, so a restore notifier takes the flag from the
+host again.
+
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- drivers/block/Kconfig  |   9 ++
+ drivers/block/Kconfig  |   9 +
  drivers/block/Makefile |   1 +
- drivers/block/kwblk.c  | 342 +++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 352 insertions(+)
+ drivers/block/kwblk.c  | 405 +++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 415 insertions(+)
  create mode 100644 drivers/block/kwblk.c
 
 diff --git a/drivers/block/Kconfig b/drivers/block/Kconfig
@@ -70,7 +78,7 @@ diff --git a/drivers/block/kwblk.c b/drivers/block/kwblk.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/block/kwblk.c
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,405 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwblk: host-backed block devices for unkernel.
@@ -95,15 +103,22 @@ new file mode 100644
 + * JSPI import, so the data copies of asynchronous requests happen while the
 + * kernel idles or yields; the request's pages stay pinned until it ends.
 + *
-+ * SMP: the host's imports answer on CPU 0 alone, and its interrupts arrive
++ * SMP: the host's imports answer on CPU 0, and its interrupts arrive
 + * there, while blk-mq calls ->queue_rq() on the submitting CPU in atomic
 + * context. Another CPU's requests wait in a list (kwblk_pending) and raise
 + * the block interrupt on CPU 0, whose handler submits them, in order,
 + * before it reaps; CPU 0 submits its own directly once that list is empty.
-+ * So every request is submitted and ended on CPU 0 (blk_mq_end_request()
++ * So those requests are submitted and ended on CPU 0 (blk_mq_end_request()
 + * there wakes the submitter wherever it sleeps). The host copies data
 + * while other CPUs run, as a DMA engine would: the request owns its pages
-+ * until it ends.
++ * until it ends. The exception: a disk the host marks KWBLK_F_ANY_CPU (its
++ * content cannot change, and every CPU's host can read it, such as a
++ * read-only image file under Node) has its reads submitted on the CPU that
++ * started them, whose host finishes them at once or answers
++ * KWBLK_SUBMIT_DEFER, and then they go to CPU 0 as above. A snapshot may
++ * be restored into a host that does not serve reads on other CPUs, so
++ * KWBLK_F_ANY_CPU is taken from the host again after a restore
++ * (kwblk_restored()).
 + *
 + * Disks are named wda, wdb, ... and probed once at boot from the host's list.
 + */
@@ -112,7 +127,9 @@ new file mode 100644
 +#include <linux/blkdev.h>
 +#include <linux/init.h>
 +#include <linux/interrupt.h>
++#include <linux/kw_park.h>
 +#include <linux/module.h>
++#include <linux/notifier.h>
 +#include <linux/slab.h>
 +#include <asm/irq.h>
 +#include <asm/wasm.h>
@@ -135,6 +152,10 @@ new file mode 100644
 +#define KWBLK_F_FLUSH		(1U << 1)	/* volatile write cache: send flushes */
 +#define KWBLK_F_DISCARD		(1U << 2)	/* accepts discard */
 +#define KWBLK_F_WRITE_ZEROES	(1U << 3)	/* accepts write-zeroes */
++#define KWBLK_F_ANY_CPU		(1U << 4)	/* reads may be submitted on any CPU */
++
++/* wasm_driver_block_submit() on a CPU other than 0: not served there, send it to CPU 0. */
++#define KWBLK_SUBMIT_DEFER	2
 +
 +struct kwblk_info {
 +	u64 size;		/* bytes */
@@ -174,6 +195,7 @@ new file mode 100644
 +
 +static int kwblk_major;
 +static unsigned int kwblk_ndevs;
++static struct kwblk_dev *kwblk_devs[KWBLK_MAX_DEVS];
 +
 +/* Hand @rq to the host, or end it if the host finished it at once. */
 +static void kwblk_submit(struct request *rq)
@@ -279,6 +301,17 @@ new file mode 100644
 +	blk_mq_start_request(rq);
 +#ifdef CONFIG_SMP
 +	if (smp_processor_id()) {
++		/* A read of a KWBLK_F_ANY_CPU disk: this CPU's host may serve it. */
++		if ((kd->info.flags & KWBLK_F_ANY_CPU) && req->op == KWBLK_OP_READ) {
++			int ret = wasm_driver_block_submit(req);
++
++			if (ret <= 0) {
++				blk_mq_end_request(rq, errno_to_blk_status(ret));
++				return BLK_STS_OK;
++			}
++			/* Only CPU 0's host completes requests later. */
++			WARN_ON_ONCE(ret != KWBLK_SUBMIT_DEFER);
++		}
 +		kwblk_defer(rq);
 +		return BLK_STS_OK;
 +	}
@@ -368,6 +401,7 @@ new file mode 100644
 +	err = add_disk(kd->disk);
 +	if (err)
 +		goto out_disk;
++	kwblk_devs[index] = kd;
 +
 +	pr_info("kwblk: %s: %llu MiB%s%s%s\n", kd->disk->disk_name,
 +		info->size >> 20, info->flags & KWBLK_F_RO ? ", ro" : "",
@@ -383,6 +417,39 @@ new file mode 100644
 +	kfree(kd);
 +	return err;
 +}
++
++#ifdef CONFIG_SMP
++/*
++ * A snapshot was restored into a new host, which may not serve reads on
++ * other CPUs (one older than KWBLK_F_ANY_CPU calls that a fatal error), or
++ * may serve them where the saving host did not: take the flag from it
++ * again. The other flags shaped the queue at probe and stay.
++ */
++static int kwblk_restored(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct kwblk_info info;
++	struct kwblk_dev *kd;
++	u32 i;
++
++	for (i = 0; i < KWBLK_MAX_DEVS; i++) {
++		kd = kwblk_devs[i];
++		if (!kd)
++			continue;
++		memset(&info, 0, sizeof(info));
++		if (wasm_driver_block_info(i, &info) < 0)
++			info.flags = 0;
++		if (info.flags & KWBLK_F_ANY_CPU)
++			kd->info.flags |= KWBLK_F_ANY_CPU;
++		else
++			kd->info.flags &= ~KWBLK_F_ANY_CPU;
++	}
++	return NOTIFY_OK;
++}
++
++static struct notifier_block kwblk_restore_nb = {
++	.notifier_call = kwblk_restored,
++};
++#endif
 +
 +static int __init kwblk_init(void)
 +{
@@ -410,6 +477,10 @@ new file mode 100644
 +		if (!kwblk_add(i, &info))
 +			kwblk_ndevs++;
 +	}
++#ifdef CONFIG_SMP
++	/* Run in kwparkd, on CPU 0, before any other task resumes. */
++	kw_park_register_restore_notifier(&kwblk_restore_nb);
++#endif
 +	return 0;
 +}
 +device_initcall(kwblk_init);

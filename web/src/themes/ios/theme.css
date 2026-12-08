@@ -45,11 +45,12 @@
 	--wm-shadow: 0 18px 50px rgb(0 0 0 / 45%); --wm-shadow-focus: 0 26px 70px rgb(0 0 0 / 60%);
 	/* The bars, at iOS's point sizes: the status bar 47 pt where the page has no
 	   top inset of its own, else a 24 pt row under the system's; the home
-	   indicator's strip 21 pt, or the bottom inset where there is one; the
+	   indicator's strip 30 pt, or the bottom inset and 14 pt more where there
+	   is one (above the bottom edge, where iOS takes swipes for itself); the
 	   navigation bar 44 pt. */
 	--tb-h: max(24px, calc(47px - var(--st)));
 	--tb-solid: var(--ios-bar);
-	--dock-h: max(0px, calc(21px - var(--sb)));
+	--dock-h: max(14px, calc(30px - var(--sb)));
 	--ios-nav-h: 44px;
 	/* The page's touch target height (style.css, coarse pointers: 40 px) as iOS's standard button, 34 pt. */
 	--hit: 34px; --hit-pad: 14px;
@@ -57,7 +58,7 @@
 	--m-radius: 22.37%;
 	accent-color: var(--ios-blue);
 }
-:root[data-desktop="ios"] #app.compact, :root[data-desktop="ios"] #app { --dock-h: max(0px, calc(21px - var(--sb))); }
+:root[data-desktop="ios"] #app.compact, :root[data-desktop="ios"] #app { --dock-h: max(14px, calc(30px - var(--sb))); }
 :root[data-desktop="ios"][data-theme="light"] {
 	--ios-blue: #007aff; --ios-red: #ff3b30; --ios-green: #34c759; --ios-orange: #ff9500; --ios-yellow: #ffcc00;
 	--ios-bg: #fff; --ios-grouped: #f2f2f7; --ios-cell: #fff; --ios-cell2: #e5e5ea; --ios-cell3: #d1d1d6;
@@ -124,7 +125,7 @@
 :root[data-desktop="ios"] .m-st-wide { font-weight: 600; opacity: .9; }
 :root[data-desktop="ios"] .m-st-center { display: flex; justify-content: center; min-width: 0; }
 :root[data-desktop="ios"] .m-st-right {
-	display: flex; align-items: center; height: 100%; min-height: 44px; padding: 0 8px 0 6px; margin-right: -6px;
+	display: flex; align-items: center; height: 100%; min-height: min(44px, var(--tb-h)); padding: 0 8px 0 6px; margin-right: -6px;
 	color: inherit; border-radius: 12px;
 }
 :root[data-desktop="ios"] .m-st-right:focus-visible { outline: 2px solid var(--ios-blue); outline-offset: -4px; }
@@ -266,7 +267,8 @@
 @keyframes ios-fade { from { opacity: 0; } }
 @keyframes ios-zoom { from { opacity: 0; transform: scale(.85); } }
 
-/* ---- the home indicator (mobile/HomeBar.tsx) ---- */
+/* ---- the home indicator (mobile/HomeBar.tsx): its target is most of the strip's width and
+   10 px over the window above it (the window's last row stays the window's) ---- */
 :root[data-desktop="ios"] #dock.m-homebar {
 	position: relative; z-index: var(--z-topbar); display: flex; justify-content: center; align-items: flex-end;
 	padding: 0 0 var(--sb); background: var(--ios-bg); transition: background-color .25s;
@@ -274,9 +276,10 @@
 :root[data-desktop="ios"] #dock.m-homebar[data-home], :root[data-desktop="ios"] #dock.m-homebar[data-switcher],
 :root[data-desktop="ios"] #app:not(.compact) #dock.m-homebar { background: transparent; }
 :root[data-desktop="ios"] .m-handle-hit {
-	position: absolute; left: 50%; bottom: 0; width: min(220px, 60%); height: calc(var(--dock-h) + var(--sb) + 14px); transform: translateX(-50%);
-	display: flex; align-items: flex-end; justify-content: center; padding-bottom: calc(var(--sb) + 8px);
+	position: absolute; left: 50%; bottom: 0; width: min(420px, calc(100% - 2 * max(16px, var(--sc)))); height: calc(var(--dock-h) + var(--sb) + 10px); transform: translateX(-50%);
+	display: flex; align-items: flex-end; justify-content: center; padding-bottom: calc(var(--sb) + (var(--dock-h) - 5px) / 2);
 	touch-action: none; cursor: grab;
+	-webkit-touch-callout: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent;
 }
 :root[data-desktop="ios"] .m-handle { width: 134px; height: 5px; border-radius: 3px; background: var(--ios-label); opacity: .9; transition: width .2s; }
 :root[data-desktop="ios"] #dock.m-homebar[data-home] .m-handle, :root[data-desktop="ios"] #dock.m-homebar[data-switcher] .m-handle,
@@ -326,6 +329,10 @@
 :root[data-desktop="ios"] .ios-nav-new > .tab-new, :root[data-desktop="ios"] .ios-winbar-end > .tab-new {
 	width: 100%; height: 100%; border-radius: 50%; color: var(--ios-blue); background: none;
 }
+/* New Tab's larger target is its button's own: the wrapper's would cover the button and take its presses. */
+:root[data-desktop="ios"] .ios-nav-new::after { content: none; }
+:root[data-desktop="ios"] .ios-nav-new > .tab-new { position: relative; }
+:root[data-desktop="ios"] .ios-nav-new > .tab-new::after { content: ""; position: absolute; inset: -4px; }
 :root[data-desktop="ios"] .ios-winbar-end > .tab-new { width: 30px; height: 30px; background: var(--ios-fill2); }
 :root[data-desktop="ios"] :is(.ios-nav-new, .ios-winbar-end) > .tab-new[data-off] { opacity: .4; }
 /* The tabs as a segmented control under the bar, with two tabs or more. */
@@ -732,10 +739,11 @@
 
 /* ---- the status bar's resources (mobile/StatusBar.tsx: the page's applet items, #tb-net, #tb-cpu, #tb-mem, #tb-disk)
    where a phone has its signal and battery: the glyph and its slim meter at the bar's size, in the bar's colour
-   (amber or red when high, as the page's), a target the bar's height and 40 pt wide. ---- */
-:root[data-desktop="ios"] .m-st-tray { justify-self: end; display: flex; align-items: center; height: 100%; }
+   (amber or red when high, as the page's), a target the bar's height and 40 pt wide. Nothing of it reaches
+   below the bar (a home screen app's row is 24 pt: style.css --st), where the windows' navigation bars are. ---- */
+:root[data-desktop="ios"] .m-st-tray { justify-self: end; display: flex; align-items: center; height: 100%; overflow: clip; }
 :root[data-desktop="ios"] .m-st-tray > .tb-btn {
-	display: inline-flex; gap: 3px; min-width: 38px; height: 30px; padding: 0 4px; border-radius: 15px; background: none; color: inherit;
+	display: inline-flex; gap: 3px; min-width: 38px; height: min(30px, var(--tb-h)); padding: 0 4px; border-radius: 15px; background: none; color: inherit;
 }
 :root[data-desktop="ios"] .m-st-tray > .tb-btn::after { content: ""; position: absolute; inset: -8px 0; }
 :root[data-desktop="ios"] .m-st-tray > .tb-btn.tb-wide { display: inline-flex; }

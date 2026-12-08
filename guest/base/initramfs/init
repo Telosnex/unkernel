@@ -8,9 +8,16 @@
 # the next boot would be systemd's, which does not come up here), else
 # /sbin/init.
 #
-#   1. devtmpfs, proc, sysfs and a tmpfs on /run;
+#   1. devtmpfs, proc, sysfs and a tmpfs on /run; address-space layout
+#      randomisation (ASLR) off, kernel.randomize_va_space 0, unless
+#      kw.aslr=1 turns it on (2, Linux's default): a program then maps at
+#      the same addresses in every run, so kwemu reuses the code an earlier
+#      process of it compiled, and its speed no longer depends on where a
+#      run's layout puts its hot pages in kwemu's direct-mapped data TLB;
+#      with kw.zram=, swap on zram (zram_swap below);
 #   2. /data: the data disk (ext4 labelled kwdata), if the host attached one,
-#      its file system grown to the device (kwbox growfs);
+#      its file system grown to the device (kwbox growfs); with
+#      kw.swapfile=, swap on /data/swapfile (swap_file below);
 #   3. the distro: the block device labelled kwroot (erofs or ext4), mounted
 #      read-only at /kw/distro; /usr/lib/kw-distro names it. None, one that
 #      does not mount or boot, or kw.root=base: the base shell (busybox
@@ -68,14 +75,64 @@ base_shell() {
 	exec /bin/busybox init
 }
 
-mode=
+mode= aslr=0 zram= swapfile=
 for a in $(cat /proc/cmdline); do
-	case $a in kw.root=*) mode=${a#kw.root=} ;; esac
+	case $a in
+	kw.root=*) mode=${a#kw.root=} ;;
+	kw.zram=*) zram=${a#kw.zram=} ;;
+	kw.swapfile=*) swapfile=${a#kw.swapfile=} ;;
+	kw.aslr=*) aslr=${a#kw.aslr=} ;;
+	esac
 done
 case $mode in
 '' | initramfs | base) ;;
 *) say "kw-overlay: ignoring kw.root=$mode (known: initramfs, base)"; mode= ;;
 esac
+case $aslr in
+0) ;;
+1) aslr=2 ;;
+*) say "kw-aslr: ignoring kw.aslr=$aslr (known: 0, 1); randomisation stays off"; aslr=0 ;;
+esac
+echo $aslr > /proc/sys/kernel/randomize_va_space
+
+# mib SIZE: SIZE (MiB, or N% of the memory) in MiB in $n; fails on anything else.
+mib() {
+	n=$1
+	case $n in *%) n=${n%\%} ;; esac
+	case $n in '' | *[!0-9]*) return 1 ;; esac
+	case $1 in *%) n=$(($(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo) * n / 100)) ;; esac
+}
+
+# kw.zram=SIZE: swap on /dev/zram0, a RAM disk that compresses its pages
+# (lz4), of SIZE MiB or SIZE% of the memory. It takes memory only for the
+# pages swapped out, at about half their size; 0: no swap.
+zram_swap() {
+	mib "$1" || { say "kw-zram: ignoring kw.zram=$1 (MiB, or a percentage of the memory)"; return; }
+	[ "$n" -gt 0 ] || return
+	[ -e /sys/block/zram0/disksize ] || { say "kw-zram: kw.zram=$1, but this kernel has no zram"; return; }
+	echo "${n}M" > /sys/block/zram0/disksize && mkswap /dev/zram0 > /dev/null && swapon -p 100 /dev/zram0 ||
+		say "kw-zram: cannot swap on /dev/zram0 (kw.zram=$1)"
+}
+[ -z "$zram" ] || zram_swap "$zram"
+
+# kw.swapfile=SIZE: swap on /data/swapfile (the data disk), SIZE MiB or
+# SIZE% of the memory, made again when its size differs (fallocate: the
+# disk's store grows only as pages are swapped out); 0 deletes it. With
+# zswap.enabled=1 the kernel keeps swapped pages compressed in memory first
+# and writes only those it evicts from there to the file. data-stop swaps
+# it off at shutdown.
+swap_file() {
+	local f=/data/swapfile
+	mib "$1" || { say "kw-swap: ignoring kw.swapfile=$1 (MiB, or a percentage of the memory)"; return; }
+	if [ "$n" -eq 0 ]; then rm -f "$f"; return; fi
+	[ -n "$data" ] || { say "kw-swap: kw.swapfile=$1, but there is no data disk"; return; }
+	if [ "$(stat -c %s "$f" 2>/dev/null)" != $((n << 20)) ]; then
+		rm -f "$f"
+		fallocate -l "${n}M" "$f" || { rm -f "$f"; say "kw-swap: no room for a ${n} MiB swap file on /data"; return; }
+	fi
+	chmod 600 "$f"
+	mkswap "$f" > /dev/null && swapon -p 10 "$f" || say "kw-swap: cannot swap on $f (kw.swapfile=$1)"
+}
 
 # bylabel LABEL: the block device whose ext4 or erofs volume label is LABEL,
 # in $found, and which of the two in $ft. Not findfs or blkid: busybox tries
@@ -111,6 +168,8 @@ if bylabel kwdata; then
 		say "kw-data: cannot mount $d (LABEL=kwdata) on /data"
 	fi
 fi
+
+[ -z "$swapfile" ] || swap_file "$swapfile"
 
 [ "$mode" = base ] && base_shell "kw.root=base on the kernel command line"
 bylabel kwroot || base_shell "no distro image (no disk labelled kwroot)"

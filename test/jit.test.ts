@@ -30,3 +30,42 @@ test("caps: a shared memory is shared also where the page hides SharedArrayBuffe
 		g.SharedArrayBuffer = sab;
 	}
 });
+
+test("nudges: detached at once, except in SpiderMonkey (Firefox), whose collection would keep a detached one", () => {
+	const g = globalThis as { ArrayBuffer: unknown };
+	const RealArrayBuffer = ArrayBuffer;
+	const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+	const made: number[] = [];
+	let detached = 0;
+	// Record the prompts instead of allocating them.
+	g.ArrayBuffer = class {
+		constructor(n: number) {
+			made.push(n);
+		}
+		transfer(): void {
+			detached++;
+		}
+	};
+	// Not attached: every compile prompts (retainedNudge 0) and then fails.
+	const prompt = (): void => {
+		const jit = new JitHost({ memory: () => new WebAssembly.Memory({ initial: 1 }), memory64: () => false, retainedNudge: 0 });
+		jit.compile(0, 0, 1);
+		jit.compile(0, 0, 1);
+		assert.equal(jit.stats.gcNudges, 2);
+	};
+	try {
+		prompt();
+		assert.deepEqual([made.length, detached], [2, 2], "detached here");
+		Object.defineProperty(globalThis, "navigator", {
+			value: { userAgent: "Mozilla/5.0 (X11; Linux x86_64; rv:164.0) Gecko/20100101 Firefox/164.0" },
+			configurable: true,
+		});
+		prompt();
+		assert.deepEqual([made.length, detached], [4, 2], "not detached in Firefox");
+		assert.deepEqual(made, Array(4).fill(64 * 2 ** 20));
+	} finally {
+		g.ArrayBuffer = RealArrayBuffer;
+		if (nav) Object.defineProperty(globalThis, "navigator", nav);
+		else delete (globalThis as { navigator?: unknown }).navigator;
+	}
+});

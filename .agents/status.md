@@ -161,17 +161,24 @@ Open:
    each 64K ops cost 1 MiB of guest RAM per CPU) only if long sessions
    show the same; per-CPU code caches on
    SMP; a cheaper decoder only if decode stays above about 8% of npm's
-   time. Apk
-   and shell: bigger regions (most remaining exits leave full ones), exits
-   into self-loop modules, `run`'s entry path and region prologues, NZCV
+   time. Long-running compiled code (Perl, node and bun loops): the
+   host is front-end bound on it, so only changes that remove host
+   instructions without adding code pay (register traffic by path,
+   hashed indirect jumps, regions formed once, bigger regions,
+   registers as parameters, per-target links and module format v2 are
+   all measured and rejected): structured forward branches for hops
+   inside a region and a shorter path through the chained exit (in
+   progress, unmeasured), then the two causes of run-to-run variance
+   (kwemu.md, Next steps). Apk
+   and shell: `run`'s entry path and region prologues, NZCV
    materialisation. Not worth revisiting: the compile threshold and heat
    policy, the block-table size, the interpreter's dispatch.
 2. **A64 features**: ARMv8.0-A with AES, PMULL, SHA1, SHA2, CRC32, LSE,
-   SHA512 and SHA3 is in (a64/isa.md, What is implemented). Not implemented: SVE/SME, SM3
-   and SM4, FP16 arithmetic, RNDR, later-architecture encodings (the
-   coverage tool lists what corpora use). The interpreter's AES is
-   bitsliced; compiled AES reads data-indexed tables, so it is not
-   constant-time on the host.
+   SHA512, SHA3 and DOTPROD is in (a64/isa.md, What is implemented). Not
+   implemented: SVE/SME, SM3 and SM4, FP16 arithmetic, RNDR,
+   later-architecture encodings (the coverage tool lists what corpora
+   use). The interpreter's AES is bitsliced; compiled AES reads
+   data-indexed tables, so it is not constant-time on the host.
 3. A cheaper data-TLB fast path, which also helps without the JIT.
 4. **Worker mode** (`createKernel({ worker: true })`, CLI `--worker`, page
    default where the page is cross-origin isolated, `?worker=0` off;
@@ -239,9 +246,12 @@ Open:
      scheduler's whim.
    - Device I/O is serialised on CPU 0 and pays two cross-thread wakeups
      per request from another CPU (kernel/smp.md, Devices; a synchronous
-     4 KiB O_DIRECT read took 80-90 µs from CPU 1 against 30-40 µs from
-     CPU 0, riscv64 guest, 2026-11-16); adaptive idle polling
-     (below) or completing on the submitting CPU would cut that.
+     4 KiB O_DIRECT read took 48-65 µs from CPU 1 against 16-19 µs from
+     CPU 0, aarch64 guest, 2026-12-01), except reads of a read-only image
+     file under Node, which the reading CPU's host serves itself
+     (`KWBLK_F_ANY_CPU`: 13-22 µs from CPU 1). Writable disks, browser
+     disks and the other devices still go through CPU 0; adaptive idle
+     polling (below) or completing on the submitting CPU would cut that.
    - Snapshots work on SMP with the CPU count they were saved with (a
      park cycle costs 13-15 ms under load, mostly a grace period in
      flight finishing; kernel/parking.md, SMP), also the page's Suspend
@@ -340,8 +350,8 @@ Open:
     Suspend and resume (web.md). A snapshot stays restorable only
     while its disks are unchanged; vsock sessions and guest TCP
     connections do not survive a restore (the guest's ends are reset), but
-    host file systems do, with their open files (in worker mode only with
-    `commit`: other worker-mode snapshots refuse while anything is
+    host file systems do, with their open files (in worker mode a
+    snapshot waits as one with `commit` does while anything is
     mounted). Next, roughly in order:
     - **Rewind and fork**: restore one snapshot again after the disk moved
       on, or several times. Needs the disk state frozen at the seal, e.g.
@@ -409,7 +419,7 @@ Open:
   of V registers, AES, PMULL, SHA1, SHA256 and SHA512 (vec.zig); the
   other generic ops (among them the scalar AdvSIMD FP forms, pairwise and
   across-lanes FP, FMULX, FABD, FACGE/FACGT, the reciprocal estimates and
-  steps, FRINT*, the other FCVT* and, without fused multiply-adds, the 2D
+  steps, vector FRINT*, the other vector FCVT* and, without fused multiply-adds, the 2D
   FMLA/FMLS, and conversions)
   are calls of the reference interpreter through the kernel's function
   table, with the module's registers spilled around them (2026-11-24).

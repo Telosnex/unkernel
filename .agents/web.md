@@ -1026,7 +1026,11 @@ deploying the page needs no kernel toolchain.
   included (every few samples also `df`, and once per new listening socket
   an `ls -ln` of `/proc/<pid>/exe` and `fd/` for its owner, as the
   default user),
-  with the SDK's host counters, guest GL's (`vm.gl`) and guest Vulkan's
+  with the SDK's host counters, the WASI programs' busy time (`KW.wasi`,
+  `stats.busyMs`: the guest's `/proc/stat` sees kwwasi asleep while its
+  program computes on the host, so the CPU share adds that time as that
+  many CPUs' worth, at most 100 %, and the CPU tooltips and facts show
+  it), guest GL's (`vm.gl`) and guest Vulkan's
   (`vm.vk`: status and stats, read only, never `load()`; without `vm.vk`,
   the option off or no WebGPU, no Vulkan row or panel, as for GL; before
   the guest's first VkInstance its state, "not loaded"). Vulkan's rates
@@ -1630,6 +1634,16 @@ answered at the kernel's next yield.
   maximize and fullscreen fill), with the keyboard sink, drag icons and
   the cursor image in it; `data-shown` while a Wayland window has the
   focus.
+- Keyboard layout (`wayland/keymap.ts`, described at its top): wland
+  sends the apps physical keys and an xkb keymap; Settings > Keyboard's
+  "Layout of Wayland apps" (`#kb-layout`, a page preference `kw.keymap`,
+  applied at once through `engine.setKeymap`) is Auto (the default: the
+  browser's layout where `navigator.keyboard.getLayoutMap()` tells,
+  Chromium, else US) or one of wland's built-in layouts (`wland/keymaps`,
+  wland 0.1.0-261208-e72f4c9 or later). US sends no keymap (the core's
+  own). `wland/keymaps` (about 19 KB gzipped) is fetched with wland or
+  when the section is first shown. `KW.wayland.layout()` and
+  `setLayout()`; `page-check.mjs --layout`.
 - Minimized and hidden: minimized follows both ways (the Dock, the title
   bar, Alt+F9, the app). wland leaves the window elements displayed
   (`manageDisplay: false`), so a minimized window flies into the Dock with
@@ -1766,7 +1780,7 @@ answered at the kernel's next yield.
   build, its entry `wlandr`). The relay at boot needs `--link-on-demand`
   (and `--version`, `--no-fence-wait`), and Firefox's input the core that
   sends seat events to every pointer and keyboard of a client: both in
-  wland 0.1.0-261122-632f589. Both pins are 0.1.0-261124-3c987e5. With an older relay the boot
+  wland 0.1.0-261122-632f589. Both pins are 0.1.0-261208-e72f4c9. With an older relay the boot
   starts none and shells get no session (plain apps fail as outside the
   page; `wland CMD` works as before). A new release: `WLANDR_VERSION` and
   `WLANDR_SHA256` in pins.sh and the npm version in `web/package.json`
@@ -2746,9 +2760,10 @@ server). They use the newest Playwright Chromium in `~/.cache/ms-playwright`
 unless `--chrome PATH` or `CHROME=` is given. There is no WebKit test
 script.
 
-`open.test.ts` and `autosuspend.test.ts` are no browser tests: plain unit
-tests of `src/open.ts` and `src/autosuspend.ts` (`node --test
-web/test/open.test.ts web/test/autosuspend.test.ts`).
+`open.test.ts`, `autosuspend.test.ts` and `stats.test.ts` are no browser
+tests: plain unit tests of `src/open.ts`, `src/autosuspend.ts` and the
+sampler's parsing in `src/stats.ts` (`node --test web/test/open.test.ts
+web/test/autosuspend.test.ts web/test/stats.test.ts`).
 
 ## Engines
 

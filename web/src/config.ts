@@ -14,6 +14,18 @@
 //
 //   ?mem=MiB                           kernel memory (default: auto, from the SDK's autoMemoryMiB():
 //                                      512 on phones, 2048 otherwise, less on low-memory devices)
+//   ?swap=zram|zswap|0                 swap, so the guest fits more than its memory, slower for
+//                                      what is swapped out (the base's /init sets it up; lz4).
+//                                      zram: a compressed RAM disk of half the memory
+//                                      (kw.zram=50%). zswap: a file on the data disk,
+//                                      /data/swapfile, of the memory's size but at most a quarter
+//                                      of the disk (swapFileMiB()), behind zswap, which keeps
+//                                      swapped pages compressed in memory and writes those it
+//                                      evicts to the file (zswap.enabled=1 kw.swapfile=MiB);
+//                                      none without the data disk. 0: no swap. Default
+//                                      (swapDefault()): zram on phones and tablets and with up to
+//                                      ZRAM_AUTO_MAX_MIB of memory, else none. A resumed session
+//                                      keeps the command line it was saved with
 //   ?append=<cmdline>                  kernel command line
 //   ?net=0                             no network device (else: the Wisp server(s), default:
 //                                      the project's)
@@ -294,7 +306,7 @@ export const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init";
 /** localStorage: the saved settings (the header above), a JSON object of strings. */
 export const SETTINGS_KEY = "kw.settings";
 /** The settings' names. ?net=0 is read as ?wisp=0 and never saved. */
-export const SETTING_NAMES: readonly string[] = ["mem", "append", "net", "wisp", "jit", "verbose", "display", "sound", "mic", "cam", "data", "datasize", "distro", "root", "worker", "shared", "cpus", "autosuspend", "askleave", "gl", "vk", "tailscale", "tsserver", "tsserverkey", "tshost"];
+export const SETTING_NAMES: readonly string[] = ["mem", "swap", "append", "net", "wisp", "jit", "verbose", "display", "sound", "mic", "cam", "data", "datasize", "distro", "root", "worker", "shared", "cpus", "autosuspend", "askleave", "gl", "vk", "tailscale", "tsserver", "tsserverkey", "tshost"];
 
 /** The saved settings ({} where there are none or localStorage refuses). */
 export function loadSettings(): Record<string, string> {
@@ -339,6 +351,12 @@ export interface Config {
 	/** ?mem= as given, or null for auto. */
 	memParam: string | null;
 	memFallbackMiB: number[];
+	/** Swap this load (?swap=, else swapDefault()), or null: boot.ts adds swapCmdline() to the command line. */
+	swap: SwapKind | null;
+	/** The Swap option: ?swap= as given (zram, zswap or off), else null for the default. */
+	swapParam: SwapKind | "off" | null;
+	/** Why this load has no swap although the option asks for it (zswap without the data disk), or null. */
+	swapWhy: string | null;
 	cmdline: string;
 	/** The command line as ?append= sets it (cmdline without kw.root=). */
 	baseCmdline: string;
@@ -578,6 +596,33 @@ export async function vkAdapterBlocker(): Promise<string | null> {
 	return "this browser's WebGPU has no adapter (navigator.gpu.requestAdapter() gives none: see chrome://gpu; Chrome on Linux needs chrome://flags/#enable-unsafe-webgpu and #enable-vulkan)";
 }
 
+/** The swap kinds (?swap=): zram, or a file on the data disk behind zswap. */
+export type SwapKind = "zram" | "zswap";
+
+/** The most memory, in MiB, with which zram swap is on by default (swapDefault()). */
+export const ZRAM_AUTO_MAX_MIB = 1024;
+
+/**
+ * The Swap option's default: zram on phones and tablets, and with up to
+ * ZRAM_AUTO_MAX_MIB of memory, where a guest runs out of memory soonest;
+ * else none. zram costs nothing until the guest swaps (measured 2026-11-30,
+ * i7-10700K, Node: no change in test/profile.ts's score; lz4 compresses 64
+ * MiB of /usr/lib in 122 ms and reads it back in 31 ms).
+ */
+export function swapDefault(mobile: boolean, memMiB: number): SwapKind | null {
+	return mobile || memMiB <= ZRAM_AUTO_MAX_MIB ? "zram" : null;
+}
+
+/** zswap's swap file in MiB: the memory's size, at most a quarter of the data disk. */
+export function swapFileMiB(memMiB: number, dataSizeGiB: number): number {
+	return Math.min(memMiB, dataSizeGiB * 256);
+}
+
+/** The command line's swap arguments (the base's /init reads them), with a space before. */
+export function swapCmdline(kind: SwapKind, memMiB: number, dataSizeGiB: number): string {
+	return kind === "zram" ? " kw.zram=50%" : ` zswap.enabled=1 kw.swapfile=${swapFileMiB(memMiB, dataSizeGiB)}`;
+}
+
 /** The kernel's limit (NR_CPUS in kw_smp.config). */
 export { MAX_CPUS };
 
@@ -661,6 +706,11 @@ export function readConfig(search: string = location.search, saved: Record<strin
 	const memParam = params.get("mem");
 	const auto = autoMemoryMiB({ mobile });
 	const fixed = memParam !== null && Number(memParam) > 0;
+	const memMiB = fixed ? Number(memParam) : auto.mib;
+	const swapAsked = params.get("swap");
+	const swapParam = swapAsked === "zram" || swapAsked === "zswap" ? swapAsked : swapAsked === "0" ? "off" : null;
+	const swapWant = swapParam === null ? swapDefault(mobile, memMiB) : swapParam === "off" ? null : swapParam;
+	const swapWhy = swapWant === "zswap" && params.get("data") === "0" ? "zswap swaps to a file on the data disk, which is off" : null;
 	const append = params.get("append");
 	const root = params.get("root") === "initramfs" ? "initramfs" : null;
 	const wispParam = params.get("wisp");
@@ -739,11 +789,14 @@ export function readConfig(search: string = location.search, saved: Record<strin
 		distroWhy,
 		guest: distro?.name ?? "none",
 		append: append || null,
-		memMiB: fixed ? Number(memParam) : auto.mib,
+		memMiB,
 		memWhy: fixed ? `set to ${memParam} MiB` : auto.why,
 		memAutoMiB: auto.mib,
 		memParam: fixed ? memParam : null,
 		memFallbackMiB: [...DEFAULT_MEMORY_FALLBACK_MIB],
+		swap: swapWhy ? null : swapWant,
+		swapParam,
+		swapWhy,
 		cmdline: root ? `${append || DEFAULT_CMDLINE} kw.root=${root}` : append || DEFAULT_CMDLINE,
 		baseCmdline: append || DEFAULT_CMDLINE,
 		cmdlineGiven: !!append || !!root,

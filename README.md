@@ -82,8 +82,8 @@ overlayfs, behaves as it does on a server, because it runs the same code.
   on WebCodecs, and [serial ports](#serial-ports), [Bluetooth](#bluetooth)
   and [USB devices](#usb-devices) from Web Serial, Web Bluetooth and WebUSB.
 - **aarch64 user space**: ARMv8.0-A with FP and AdvSIMD plus the AES,
-  PMULL, SHA1, SHA2, SHA512, SHA3, CRC32 and LSE atomics extensions, so
-  distribution binaries and
+  PMULL, SHA1, SHA2, SHA512, SHA3, JSCVT, CRC32, LSE atomics and dot
+  product (SDOT/UDOT) extensions, so distribution binaries and
   OpenSSL's hardware AES, GHASH and SHA paths run unchanged. aarch64 is a
   first-class port of
   every distribution, so their full, current package archives are
@@ -260,7 +260,7 @@ wasm speed, under unmodified binaries with a real MMU.
 | Approach | Kernel | User space | MMU |
 | --- | --- | --- | --- |
 | Whole-machine emulators (v86, JSLinux, container2wasm, QEMU's wasm build) | Linux, emulated | unmodified, emulated | emulated |
-| Syscall emulators | none: a runtime reimplements the syscalls | unmodified, emulated | the runtime's own |
+| Syscall emulators (WebVM / CheerpX) | none: a runtime reimplements the syscalls | unmodified, emulated | the runtime's own |
 | POSIX runtimes for wasm (Wasmer WASIX, WebContainers, BrowserPod) | none: a runtime provides the syscalls | rebuilt for wasm, or JavaScript | none |
 | Linux without an MMU (linux-wasm, tombl/linux, WasmLinux (LKL)) | Linux, native wasm | rebuilt for wasm | none |
 | **unkernel** | **Linux, native wasm** | **unmodified aarch64, emulated** | **real page tables** |
@@ -354,10 +354,13 @@ const { code, kind } = await vm.exited;          // 0, "halt"
 Importing `unkernel` picks the Node or browser entry automatically, and
 `unkernel/node` or `unkernel/web` selects one explicitly. The kernel ships
 in the package (`unkernel/unkernel.wasm`) and loads from next to the entry,
-streamed and compiled while it downloads. It carries a small base system
-that mounts a distro image read-only under an overlay root and runs its
-init; `createKernel()` without `distro` boots the base shell
-(busybox and unkernel's tools), which needs no download.
+streamed and compiled while it downloads. Vite's dev server before Vite 8
+pre-bundles the entry away from it (and from the GL and Vulkan renderers'
+files): there, add `optimizeDeps: { exclude: ["unkernel"] }` to the Vite
+config. It carries a small base system that mounts a distro image
+read-only under an overlay root and runs its init; `createKernel()`
+without `distro` boots the base shell (busybox and unkernel's tools),
+which needs no download.
 
 The distro images are not in the package. On Node, `fetchDistro("alpine")`
 (or `"debian"`) downloads one once from the GitHub release of the
@@ -483,7 +486,9 @@ faster, in the origin private file system (`backend: "opfs"`, for a kernel
 in a worker: `{ kind: "data", template: "bundled", backend: "opfs" }`);
 `migrateDataDisk()` moves one from IndexedDB to OPFS. Anything that implements
 `BlockDevice` works too, and a disk of your own can be the root:
-`cmdline: "console=hvc0 root=/dev/wda rw"` with `initrd: null`.
+`cmdline: "console=hvc0 root=/dev/wda rw"` with `initrd: null`. The kernel
+takes at most 16 disks, `/dev/wda` to `/dev/wdp`, the distro image
+included; `createKernel()` rejects more with a `BootError`.
 
 `distro` takes an image of your own too: an erofs or ext4 file system
 labelled `kwroot` with an aarch64 user space, a working `/bin/sh`, and an
@@ -911,7 +916,7 @@ the machine run on, `{ stop: true }` stops it, and `{ commit }` stops it only
 once the snapshot is stored, so a failed save never loses the machine.
 Disks are not copied: a restore needs the same disks, unwritten since, and
 the same devices and CPU count, or `createKernel()` rejects with the reason.
-Host mounts (in worker mode only with `commit`) and detachable sessions
+Host mounts and detachable sessions
 survive a restore, and only a session on a pty can be detachable; other
 vsock sessions and TCP connections are reset. The encoded size grows with
 `memoryMiB` even for an idle guest (the base shell: 22 MiB at 512 MiB,
@@ -944,7 +949,8 @@ Node (2026-12-01, Alpine), `createKernel()` resolved about 150 ms later
 with `worker: true` (starting the worker), and from then on an `exec()`
 round trip (about 2.5 ms) and guest code ran at the same speed in both
 modes. In worker mode a snapshot taken while host file systems are mounted
-needs `commit`.
+keeps the guest at the snapshot point until its disks are durable and the
+mounts are saved, as with `commit`, also when the guest runs on afterwards.
 
 An SMP kernel boots on several CPUs with `cpus: 4` (at most `MAX_CPUS`,
 16, the kernel's limit), each CPU in a thread of its own on one shared
@@ -977,6 +983,8 @@ if (!support.ok) throw new Error(support.problems.join("\n"));
 
 const vm = await createKernel({
   kernel: "./my-kernel.wasm",                    // a URL, bytes, a Response or a WebAssembly.Module
+  kernelFetch: { cache: "no-cache" },            // fetch options for the kernel URL (only cache so far): revalidated on every load,
+                                                 // the default here ("default" for the bundled kernel, or a URL that names its content)
   initrd: "./initramfs.cpio.gz",                 // null: none
   cmdline: "console=hvc0 rdinit=/init",
   memoryMiB: 1024,
@@ -1002,6 +1010,12 @@ guest memory, and `/tmp`, `/run` and `/dev/shm` are memory too, with or
 without one: each is a tmpfs capped at half the guest's memory, and they
 share it. For more scratch space, raise `memoryMiB`, or attach a data disk
 and write outside `/tmp`.
+
+Guest address-space layout randomisation (ASLR) is off by default: the
+bundled initramfs sets `kernel.randomize_va_space` to 0, so a program gets
+the same addresses in every run, which kwemu runs faster (it reuses code
+compiled by earlier processes) and more evenly.
+`aslr: true` (the CLI's `--aslr`) turns it on.
 
 The SDK has some limits, on top of the kernel's [known
 limits](#-known-limits). There is no guest agent beyond terminal sessions, so
@@ -1091,7 +1105,7 @@ GPL-2.0-or-later). [THIRD-PARTY.md](THIRD-PARTY.md), in the package and on
 the page at `/licenses.md`, lists what is not unkernel's, with the notices
 its licenses ask for. The distro images it downloads hold the distributions'
 packages, which keep their own licenses. The
-kernel's source is Linux 7.3.4 plus
+kernel's source is Linux 7.3.8 plus
 [kernel/patches/linux](kernel/patches/linux) (`arch/wasm` is based on
 linux-wasm's). Those patches and
 `kernel/tools/fake-llvm` are GPL-2.0-only, and the patches in

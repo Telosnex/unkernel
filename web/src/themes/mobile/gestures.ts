@@ -67,6 +67,12 @@ export function attachHomeBar(el: HTMLElement, h: BarHandlers): () => void {
 		clearTimeout(rest);
 		if (-dy > REST_PX) rest = setTimeout(() => { if (p && !p.done && -p.dy > REST_PX) finish("switcher"); }, REST_MS);
 	};
+	const vertical = (q: NonNullable<typeof p>) => {
+		const dt = performance.now() - q.t;
+		const fast = -q.dy / Math.max(1, dt) > FLING;
+		const rested = performance.now() - q.still > REST_MS * 0.6;
+		finish(-q.dy > innerHeight * 0.45 || (rested && -q.dy > REST_PX && !fast) ? "switcher" : -q.dy > HOME_PX || fast ? "home" : "cancel");
+	};
 	const up = (e: PointerEvent) => {
 		if (!p || e.pointerId !== p.id) return;
 		const q = p, dt = performance.now() - q.t;
@@ -82,15 +88,18 @@ export function attachHomeBar(el: HTMLElement, h: BarHandlers): () => void {
 			} else if (q.axis === "h") {
 				q.done = true;
 				if (Math.abs(q.dx) > SIDE_PX) h.end(q.dx > 0 ? "back" : "forward");
-			} else {
-				const fast = -q.dy / Math.max(1, dt) > FLING;
-				const rested = performance.now() - q.still > REST_MS * 0.6;
-				finish(-q.dy > innerHeight * 0.45 || (rested && -q.dy > REST_PX && !fast) ? "switcher" : -q.dy > HOME_PX || fast ? "home" : "cancel");
-			}
+			} else vertical(q);
 		}
 		p = null;
 	};
-	const cancel = (e: PointerEvent) => { if (p && e.pointerId === p.id) { finish("cancel"); p = null; } };
+	// The browser took the pointer (iOS does for its own gestures near the screen's edge, or a long press):
+	// a swipe up that had gone far enough still counts, as it would on release.
+	const cancel = (e: PointerEvent) => {
+		if (!p || e.pointerId !== p.id) return;
+		if (p.axis === "v") vertical(p);
+		else finish("cancel");
+		p = null;
+	};
 	el.addEventListener("pointerdown", down);
 	el.addEventListener("pointermove", move);
 	el.addEventListener("pointerup", up);

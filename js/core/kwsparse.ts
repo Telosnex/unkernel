@@ -15,6 +15,8 @@
 // Only blocks that are not all zeros are stored; every other block reads as
 // zeros.
 
+import { isZeroBytes } from "./zero-scan.ts";
+
 export const KWSPARSE_MAGIC = "KWSPARS1";
 const HEADER = 24;
 
@@ -32,14 +34,7 @@ export interface KwsparseImage {
 
 /** All bytes zero? */
 export function isZeroBlock(b: Uint8Array): boolean {
-	// Compare 4 bytes at a time when aligned (the common case).
-	if ((b.byteOffset & 3) === 0 && (b.length & 3) === 0) {
-		const w = new Uint32Array(b.buffer, b.byteOffset, b.length / 4);
-		for (let i = 0; i < w.length; i++) if (w[i]) return false;
-		return true;
-	}
-	for (let i = 0; i < b.length; i++) if (b[i]) return false;
-	return true;
+	return isZeroBytes(b, 0, b.length);
 }
 
 /** The header of a kwsparse image holding the given block indices (ascending). */

@@ -10,6 +10,20 @@
 
 PATH=/run/kw-lower/bin
 mountpoint -q /data || exit 0
+# A swap file there (kw.swapfile=) keeps /data busy: swapped off when what
+# it holds (tmpfs files too) fits in memory, else swapoff would wake the OOM
+# killer; then /data stays busy, synced but not marked clean.
+if [ -e /data/swapfile ]; then
+	used=$(awk '$1 == "/data/swapfile" { print $4 }' /proc/swaps)
+	avail=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
+	if [ -z "$used" ]; then
+		:
+	elif [ "$used" -lt "$avail" ] && swapoff /data/swapfile; then
+		:
+	else
+		echo "kw-shutdown: the swap file on /data holds $((used / 1024)) MiB, more than memory has room for: left on"
+	fi
+fi
 sync
 if [ "$(sed -n 's/^upper=//p' /run/kw-base 2>/dev/null)" = data ]; then
 	mount -o remount,ro / 2>/dev/null

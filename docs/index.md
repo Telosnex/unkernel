@@ -74,7 +74,7 @@ Anything a program relies on, from `/proc` and `epoll` to cgroups and overlayfs,
 - **Linux's own TCP/IP stack**, with DHCP and DNS, reaching the internet through your host's sockets or a Wisp proxy.
 - **cgroups, namespaces, userfaultfd, fanotify and TUN**: enough for systemd to boot Ubuntu 26.10 to `multi-user.target`.
 - **Devices**: a framebuffer, evdev keyboard, mouse and touch, sound and a microphone through ALSA, a V4L2 camera, AF_VSOCK, shared memory with the host, a virtio-gpu with guest GL and Vulkan on the page's WebGL2 and WebGPU, VA-API video on WebCodecs, and serial ports, Bluetooth and USB devices from Web Serial, Web Bluetooth and WebUSB.
-- **aarch64 user space**: ARMv8.0-A with FP and AdvSIMD plus the crypto, CRC32 and LSE atomics extensions, so distribution binaries run unchanged.
+- **aarch64 user space**: ARMv8.0-A with FP and AdvSIMD plus the crypto, CRC32, LSE atomics and dot product extensions, so distribution binaries run unchanged.
 
 ## How it works
 

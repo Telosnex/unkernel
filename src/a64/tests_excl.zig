@@ -397,6 +397,7 @@ test "a64 system: ID registers, read-only registers, FPCR/FPSR masks" {
     if (isa & fb(.crc32) != 0) isar0 |= 1 << 16;
     if (isa & fb(.lse) != 0) isar0 |= 2 << 20;
     if (isa & fb(.sha3) != 0) isar0 |= 1 << 32;
+    if (isa & fb(.dotprod) != 0) isar0 |= 1 << 44;
     try t.expectEqual(isar0, m.regs.x[4]);
     try t.expectEqual(@as(u64, 0x0000_0111_ff00_0000), m.regs.x[5]);
     try t.expectEqual(@as(u64, 6), m.regs.x[6]);

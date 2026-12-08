@@ -174,8 +174,9 @@ jobs:
             echo "clang=$(clang --version | head -1 | sha256sum | cut -c1-16)"
           } >> "$GITHUB_OUTPUT"
 
-      # Patched wasm-ld. With vendor/toolchain/bin/wasm-ld present, build.sh
-      # skips the toolchain step; lld is linked statically against LLVM.
+      # Patched wasm-ld. With vendor/toolchain/bin/wasm-ld present and its
+      # stamp (.llvm-patches) matching kernel/patches/llvm, build.sh skips
+      # the toolchain step; lld is linked statically against LLVM.
       # The key leaves out the clang version: apt.llvm.org rebuilds change
       # it often, and which clang compiled the linker does not matter.
       - name: Restore toolchain
@@ -188,11 +189,16 @@ jobs:
           key: toolchain-${{ runner.os }}-${{ steps.keys.outputs.llvm }}-${{ hashFiles('kernel/patches/llvm/**') }}
           # The earlier key (with the clang version), only while that cache exists.
           restore-keys: toolchain-${{ runner.os }}-${{ steps.keys.outputs.llvm }}-${{ steps.keys.outputs.clang }}-${{ hashFiles('kernel/patches/llvm/**') }}
+      # A toolchain cached before build.sh stamped it has no stamp, and the
+      # kernel build would rebuild it from scratch (no LLVM source or build
+      # directory is cached). The key hashes the same patches, so stamp it
+      # here (build.sh's llvm_patches_sum).
       - name: Build the patched wasm-ld
-        if: steps.toolchain.outputs.cache-hit != 'true'
         run: |
           if [ -x vendor/toolchain/bin/wasm-ld ]; then
             echo "restored from ${{ steps.toolchain.outputs.cache-matched-key }}"
+            [ -f vendor/toolchain/bin/.llvm-patches ] ||
+              cat kernel/patches/llvm/*.patch | sha256sum | cut -d' ' -f1 > vendor/toolchain/bin/.llvm-patches
           else
             kernel/build.sh toolchain
           fi

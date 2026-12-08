@@ -13,7 +13,7 @@
 //     [--disk FILE] [--out FILE] [--raw] [--detail] [--list] [--from FILE.json] [NAME=]BUNDLE.wasm[,VAR=VALUE...] ...
 //
 // VAR=VALUE after a bundle sets test/work-bench.sh's variables for that
-// variant (ASLR=0, PERL_N=2, ...), so one bundle can be listed twice. --rows
+// variant (ASLR=2, PERL_N=2, ...), so one bundle can be listed twice. --rows
 // takes row names or groups (perl, py, cc, sh, node; --list prints them).
 // --cpus 2 boots the SMP kernel of each bundle. The disk (default the work
 // disk, WORK_DISK in the environment or jit2-scratch/disks/debian-work.img;

@@ -74,7 +74,10 @@ template if missing).
 - At poweroff the distro's init runs `/usr/lib/kw/shutdown`: with `/data`
   mounted it stops every process, then `/usr/lib/kw/data-stop` remounts
   `/` and `/data` read-only on a data upper (else unmounts `/data`), so
-  ext4 is clean (`e2fsck -fn`).
+  ext4 is clean (`e2fsck -fn`). A swap file there (`kw.swapfile=`,
+  kernel/guest.md) is swapped off first; when it holds more than memory
+  has room for, it stays on, and `/data` stays busy: synced, its journal
+  replayed at the next mount.
 - Tested by `test/distro.test.ts` on both distros: changes (in the user's
   home) persist; a
   deleted `/bin/sh` falls back with the SAFE MODE line, its repair from

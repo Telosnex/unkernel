@@ -60,6 +60,12 @@ const OOM_DEADLINE_MS = 20000;
 /** Safety-net retries if a GFP_KERNEL allocation happens to hit OOM before erofs's GFP_NOFS path. */
 const TRIES = 5;
 /**
+ * How long one try may take to reach the stall or the end. On 2 CPUs (no
+ * pre-fill) perl filled 192 MiB in 70-80 s on a loaded x86-64 host
+ * (2026-12-08), progressing all along.
+ */
+const TRY_MS = 180000;
+/**
  * Drive the guest reliably into erofs's GFP_NOFS zstd decompression stall:
  * 1. Open large compressed files under /usr with POSIX_FADV_RANDOM (arm64
  *    fadvise64 = 223, advice = 1) so each 4 KiB sysread allocates only a
@@ -98,7 +104,7 @@ const CASES = [
 	{ name: "SMP kernel on 2 CPUs with messages, perl on CPU 0", shared: false, cpus: 2, pin: "taskset -c 0 " },
 ] as const;
 
-for (const { name, shared, cpus, pin } of CASES) test(`${name}: in a GFP_NOFS allocation stall the console echoes and a host command ends it through the OOM killer (Debian)`, { skip: noDebian || (cpus > 1 && !hasSmpPatch && "the bundle has no SMP kernel"), timeout: 300000 }, async (t) => {
+for (const { name, shared, cpus, pin } of CASES) test(`${name}: in a GFP_NOFS allocation stall the console echoes and a host command ends it through the OOM killer (Debian)`, { skip: noDebian || (cpus > 1 && !hasSmpPatch && "the bundle has no SMP kernel"), timeout: 900000 }, async (t) => {
 	const vm = await createKernel({ kernel, worker: true, shared, cpus, distro: debian, memoryMiB: MEMORY_MIB, log: () => {} });
 	// A stuck kernel must not keep the test process alive.
 	t.after(() => Promise.race([vm.stop({ reason: "test cleanup" }), sleep(10000)]));
@@ -135,8 +141,8 @@ for (const { name, shared, cpus, pin } of CASES) test(`${name}: in a GFP_NOFS al
 	for (let i = 0; ; i++) {
 		at = text.length;
 		vm.write(pin + hog(cpus === 1) + "\n");
-		const m = await until(/page allocation stall for \d+ secs: order:\d+, mode:\S+|hog-status=(\d+)/, at, 60000);
-		assert.ok(m, `neither a stall nor an end in 60 s; console tail:\n${tail()}`);
+		const m = await until(/page allocation stall for \d+ secs: order:\d+, mode:\S+|hog-status=(\d+)/, at, TRY_MS);
+		assert.ok(m, `neither a stall nor an end in ${TRY_MS / 1000} s; console tail:\n${tail()}`);
 		if (!m[0].startsWith("hog-status")) {
 			t.diagnostic(`try ${i + 1}: ${m[0]}`);
 			assert.match(m[0], /GFP_NOFS/);
@@ -173,4 +179,65 @@ for (const { name, shared, cpus, pin } of CASES) test(`${name}: in a GFP_NOFS al
 	const after = text.length;
 	vm.write("echo still-$((6*7))\n");
 	assert.ok(await until(/still-42/, after, 10000), `no shell after the kill; console tail:\n${tail()}`);
+});
+
+// The same without memory pressure, on every run: a read() of 512 MiB from
+// /dev/urandom stays in the kernel for seconds (get_random_bytes_user()
+// calls cond_resched() every page), and the console must echo keys typed
+// meanwhile within LONG_READ_ECHO_MS. Without the yield in
+// kw_cond_resched_poll() the first key waited for dd to end: 13.1 s on the
+// UP kernel with messages, 10.7 s on CPU 0 of 2, and inline (the kernel on
+// this thread) this test's own timers stopped for 10.3 s; with it, the
+// longest echo was 38 ms (2026-12-08, a loaded x86-64 host). The base shell
+// has no taskset, so the SMP case runs on Debian.
+/** The longest echo while the read runs: about 20 ms when the kernel yields. */
+const LONG_READ_ECHO_MS = 1000;
+const LONG_READ_CASES = [
+	{ name: "UP kernel, worker mode with messages", worker: true, cpus: 1 },
+	{ name: "UP kernel, inline", worker: false, cpus: 1 },
+	{ name: "SMP kernel on 2 CPUs with messages, dd on CPU 0 (Debian)", worker: true, cpus: 2 },
+] as const;
+
+for (const { name, worker, cpus } of LONG_READ_CASES) test(`${name}: the console echoes keys typed during one long read() in the kernel`, { skip: (cpus > 1 && (noDebian || (!hasSmpPatch && "the bundle has no SMP kernel"))) || undefined, timeout: 300000 }, async (t) => {
+	const vm = await createKernel({ kernel, cpus, memoryMiB: 1024, log: () => {}, ...(worker && { worker: true, shared: false }), ...(cpus > 1 && { distro: debian }) });
+	t.after(() => Promise.race([vm.stop({ reason: "test cleanup" }), sleep(10000)]));
+	if (worker) assert.equal(vm.transport, "messages");
+	const dec = new TextDecoder();
+	let text = "";
+	void (async () => {
+		const reader = vm.output.getReader();
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			text += dec.decode(value, { stream: true });
+		}
+	})();
+	await vm.exec("true", [], { user: "root", timeout: 120000 });
+	let ended = false;
+	const dd = vm.exec(cpus > 1 ? "taskset" : "dd", [...(cpus > 1 ? ["-c", "0", "dd"] : []), "if=/dev/urandom", "of=/dev/null", "bs=512M", "count=3"], { user: "root", timeout: 240000 }).finally(() => (ended = true));
+	// Inline, this thread's timers wait for the kernel as the console does.
+	let last = Date.now(), gap = 0;
+	const timer = setInterval(() => {
+		gap = Math.max(gap, Date.now() - last);
+		last = Date.now();
+	}, 10);
+	await sleep(1000);
+	const lat: number[] = [];
+	for (let i = 0; i < 8 && !ended; i++) {
+		const key = `key${i}q`;
+		const from = text.length;
+		const sent = Date.now();
+		vm.write(key);
+		while (!text.includes(key, from) && Date.now() - sent < 30000) await sleep(1);
+		lat.push(Date.now() - sent);
+		await sleep(97);
+	}
+	const busy = !ended;
+	vm.write("\x15");
+	assert.equal((await dd).exitCode, 0);
+	clearInterval(timer);
+	t.diagnostic(`echo ms: ${lat.join(" ")}; longest gap between 10 ms timers: ${gap} ms`);
+	assert.ok(gap <= LONG_READ_ECHO_MS, `this thread's timers waited ${gap} ms: the kernel did not yield during the read`);
+	assert.ok(Math.max(...lat) <= LONG_READ_ECHO_MS, `an echo took ${Math.max(...lat)} ms (${lat.join(" ")}): the kernel did not yield during the read`);
+	assert.ok(busy && lat.length === 8, `dd ended before the keys were echoed (${lat.length} of 8): the read was too short to tell`);
 });

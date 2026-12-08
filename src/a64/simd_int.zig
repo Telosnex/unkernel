@@ -285,6 +285,25 @@ pub fn bcast(v: u128, size: u2, i: usize) u128 {
     const r = c.replicate(x, @as(u7, 8) << size);
     return c.v128(r, r);
 }
+/// SDOT, UDOT (FEAT_DotProd): each 32-bit lane of d plus the four products
+/// of the bytes of n and m in that lane (signed x signed or unsigned x
+/// unsigned), wrapping; `nl` lanes (2 or 4), the others zero.
+pub fn dot(n: u128, m: u128, d: u128, signed: bool, nl: usize) u128 {
+    const a = c.lanes(u8, n);
+    const b = c.lanes(u8, m);
+    const acc = c.lanes(u32, d);
+    var r: [4]u32 = @splat(0);
+    for (0..nl) |i| {
+        var sum: i32 = 0;
+        for (0..4) |j| {
+            const x: i32 = if (signed) @as(i8, @bitCast(a[4 * i + j])) else a[4 * i + j];
+            const y: i32 = if (signed) @as(i8, @bitCast(b[4 * i + j])) else b[4 * i + j];
+            sum += x * y; // at most 4 * 255 * 255: no overflow
+        }
+        r[i] = acc[i] +% @as(u32, @bitCast(sum));
+    }
+    return c.fromLanes(u32, r);
+}
 /// FPSR.QC |= qc (call after the last thing that can trap).
 pub inline fn setQc(s: c.St, qc: bool) void {
     if (qc) s.r.fpsr |= c.FPSR_QC;
@@ -485,4 +504,48 @@ test "simd_int: doubling multiplies on 16-bit boundaries" {
             try t.expectEqual(q1, q2);
         }
     };
+}
+
+test "simd_int: dot products against an i128 reference" {
+    const t = std.testing;
+    var rng = std.Random.DefaultPrng.init(11);
+    const r = rng.random();
+    const edges = [_]u8{ 0, 1, 0x7f, 0x80, 0x81, 0xff, 0xfe, 0x40, 0xc0 };
+    for (0..4096) |k| {
+        var nb: [16]u8 = undefined;
+        var mb: [16]u8 = undefined;
+        for (&nb, &mb) |*x, *y| {
+            x.* = if (k % 3 == 0) edges[r.uintLessThan(usize, edges.len)] else r.int(u8);
+            y.* = if (k % 3 == 0) edges[r.uintLessThan(usize, edges.len)] else r.int(u8);
+        }
+        if (k == 0) {
+            nb = @splat(0x80);
+            mb = @splat(0x80);
+        } else if (k == 1) {
+            nb = @splat(0xff);
+            mb = @splat(0xff);
+        }
+        const acc: [4]u32 = if (k < 4) .{ 0x7fff_ffff, 0xffff_ffff, 0x8000_0000, 0xffff_0000 } else .{ r.int(u32), r.int(u32), r.int(u32), r.int(u32) };
+        const n = c.fromLanes(u8, nb);
+        const m = c.fromLanes(u8, mb);
+        const d = c.fromLanes(u32, acc);
+        for ([_]bool{ false, true }) |signed| for ([_]usize{ 2, 4 }) |nl| {
+            const got = c.lanes(u32, dot(n, m, d, signed, nl));
+            for (0..4) |i| {
+                var want: i128 = 0;
+                if (i < nl) {
+                    want = acc[i];
+                    for (0..4) |j| want += int(u8, nb[4 * i + j], signed) * int(u8, mb[4 * i + j], signed);
+                }
+                try t.expectEqual(@as(u32, @truncate(@as(u128, @bitCast(want)))), got[i]);
+            }
+        };
+    }
+    // -128 * -128 * 4 = 65536 and 255 * 255 * 4 = 260100 added to 0xffffffff wrap
+    const all80 = c.fromLanes(u8, @splat(0x80));
+    const allff = c.fromLanes(u8, @splat(0xff));
+    const ones = c.fromLanes(u32, @splat(0xffff_ffff));
+    try t.expectEqual(c.fromLanes(u32, @splat(65535)), dot(all80, all80, ones, true, 4));
+    try t.expectEqual(c.fromLanes(u32, .{ 260099, 260099, 0, 0 }), dot(allff, allff, ones, false, 2));
+    try t.expectEqual(c.fromLanes(u32, @splat(4)), dot(allff, allff, 0, true, 4)); // -1 * -1, four times
 }

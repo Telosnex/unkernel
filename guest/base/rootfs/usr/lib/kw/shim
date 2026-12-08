@@ -25,7 +25,8 @@
 #   opencode  https://registry.npmjs.org/SCOPE/cli-PLATFORM/-/cli-PLATFORM-VERSION.tgz
 #             VERSION and SCOPE from opencode.ai/update/api/latest/cli/npm (or
 #             KW_OPENCODE_VERSION=X.Y.Z); ~/.opencode/bin/opencode, symlinked
-#             from ~/.local/bin/opencode.
+#             from ~/.local/bin/opencode. The musl build needs libstdc++
+#             (installed with apk).
 #   node      https://nodejs.org/dist/vVERSION/node-vVERSION-linux-ARCH.tar.gz,
 #             on musl (Alpine) the unofficial-builds.nodejs.org build of
 #             the Node.js project (node-vVERSION-linux-ARCH-musl), VERSION
@@ -76,7 +77,13 @@ link=$bin/$tool
 # installed: ~/.local/bin/TOOL is a program, not a shim that an earlier
 # page wrote there ("# kw-shim N" on line 2), which this replaces.
 installed() { [ -x "$link" ] && ! head -n 2 "$link" 2>/dev/null | grep -q '^# kw-shim [0-9]'; }
-run() { exec 9>&-; exec "$link" "$@"; }
+run() {
+	exec 9>&-
+	if [ "$tool" = claude ]; then
+		export CLAUDE_CODE_NO_FLICKER="${CLAUDE_CODE_NO_FLICKER-1}"
+	fi
+	exec "$link" "$@"
+}
 installed && run "$@"
 
 set -o pipefail
@@ -207,7 +214,9 @@ opencode)
 	t=linux-$plat$libc
 	url=https://registry.npmjs.org/$scope/cli-$t/-/cli-$t-$ver.tgz
 	dir=$HOME/.opencode/bin file=opencode size=280000000
-	unpack() { tar -xzOf - package/bin/opencode && cat >/dev/null; } ;;
+	unpack() { tar -xzOf - package/bin/opencode && cat >/dev/null; }
+	# The musl build links libstdc++ (not in Alpine's image), as bun's does.
+	[ -z "$libc" ] || needlib libstdc++.so.6 libstdc++ libstdc++6 ;;
 node)
 	if [ -n "$libc" ]; then
 		N=https://unofficial-builds.nodejs.org/download/release p=linux-$plat-musl

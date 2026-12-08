@@ -24,6 +24,7 @@ import type { BtDown, BtUp } from "./bluetooth.ts";
 import type { UsbFromWorker, UsbToWorker } from "./usb.ts";
 import type { GpuInit, GpuReply, GpuRequest } from "./gl-gpu.ts";
 import type { ExitKind } from "./kernel.ts";
+import type { FetchInit } from "./load.ts";
 import type { BootProgress, InstanceStats } from "./instance.ts";
 import type { KernelSnapshot } from "./snapshot.ts";
 import type { ProfileOptions, ProfileReport } from "./profile.ts";
@@ -39,13 +40,20 @@ export type WorkerSource = string | Uint8Array;
 /** Everything the worker needs to boot. It loads and compiles the kernel itself. */
 export interface WorkerBootSpec {
 	kernel: WorkerSource | WebAssembly.Module;
+	/** A kernel URL's fetch options, resolved by the owner (CreateKernelOptions.kernelFetch: the worker's `kernel` is always given). */
+	kernelFetch?: FetchInit;
 	/** undefined = the module's bundled initramfs (if any), null = none. */
 	initrd: WorkerSource | null | undefined;
 	cmdline?: string;
 	memoryMiB: number;
 	memoryFallbackMiB?: number[];
 	memory64?: boolean;
+	/** CreateKernelOptions.zram and zswap. */
+	zram?: boolean | number;
+	zswap?: boolean | number;
 	jit?: boolean;
+	/** CreateKernelOptions.aslr: `kw.aslr=1` on the command line. */
+	aslr?: boolean;
 	/** CPUs for an SMP kernel (CreateKernelOptions.cpus); the worker starts their threads itself. */
 	cpus?: number;
 	consoleSize?: { cols: number; rows: number };
@@ -249,7 +257,7 @@ export type FromWorker =
 	| { t: "input-state"; mask: number }
 	/**
 	 * The answer to "frame-want" `id`: the mode, and the pixels as packed
-	 * XRGB8888 rows (width * 4 bytes; transferred), or null when the picture
+	 * rows in mode.format (width * 4 bytes; transferred), or null when the picture
 	 * did not change since the last frame sent or no program has the display.
 	 */
 	| { t: "frame"; id: number; mode: DisplayMode | null; data: Uint8Array | null }
@@ -317,7 +325,7 @@ export type FromWorker =
 	 * A "snapshot" with `commit` at the kernel's consistent point, its disks
 	 * durable: the snapshot (memory transferred) for the owner to commit; the
 	 * kernel waits for "snapshot-commit". `vsockIn`: the vsock packets the
-	 * worker had delivered to the kernel by then, of those the owner sent.
+	 * kernel had taken at the snapshot point, of those the owner sent.
 	 */
 	| { t: "snapshot-held"; id: number; snapshot: KernelSnapshot; vsockIn: number }
 	/**

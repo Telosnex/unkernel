@@ -8,7 +8,7 @@
 // The system apps' windows (Settings, System) are sysapps.ts's.
 import { flushSync } from "react-dom";
 import { RESUME_AUTO, RESUME_BY_HAND, RESUME_FRESH, allowLeave, resumeAskedFor, resumeRequestKind, type ResumeRequest } from "./autosuspend.ts";
-import { DATA_SIZE_DEFAULT, DEFAULT_CMDLINE, DEFAULT_DISTRO, SETTING_NAMES, glDefault, saveSettings, type Config } from "./config.ts";
+import { DATA_SIZE_DEFAULT, DEFAULT_CMDLINE, DEFAULT_DISTRO, SETTING_NAMES, glDefault, saveSettings, swapDefault, type Config } from "./config.ts";
 import { KW, type KWError } from "./kw.ts";
 import { store } from "./prefs.ts";
 import { initStore, isRunning, isUp, phase, type Ask, type PadLayout, type CheckResult, type Options, type Phase, type State, type SuspendStep, type UiState } from "./store.ts";
@@ -136,6 +136,7 @@ export function createUi(cfg: Config) {
 	cfg.fontSize = fontPref === "auto" ? autoFont() : Number(fontPref);
 	const options: Options = {
 		mem: cfg.memParam || "auto",
+		swap: cfg.swapParam ?? "auto",
 		net: !cfg.net ? "off" : cfg.wisp ? "custom" : "default",
 		wisp: (cfg.wisp ?? []).join(", "), // the default servers are not shown
 		jit: cfg.jit ? "on" : "off",
@@ -662,6 +663,9 @@ export function createUi(cfg: Config) {
 		const p = new URLSearchParams(cfg.settings);
 		const set = (k: string, v: string | null) => (v === null ? p.delete(k) : p.set(k, v));
 		set("mem", o.mem === "auto" ? null : o.mem);
+		// Swap: saved only where it differs from its default for the memory chosen (config.ts swapDefault()).
+		const swapOn = o.swap === "auto" ? null : o.swap === "off" ? "off" : o.swap;
+		set("swap", swapOn === null || swapOn === (swapDefault(cfg.mobile, o.mem === "auto" ? cfg.memAutoMiB : Number(o.mem)) ?? "off") ? null : swapOn === "off" ? "0" : swapOn);
 		const wisp = o.wisp.split(",").map((s) => s.trim()).filter(Boolean).join(",");
 		set("wisp", o.net === "off" ? "0" : o.net === "custom" && wisp ? wisp : null);
 		set("jit", o.jit === "off" ? "0" : null);

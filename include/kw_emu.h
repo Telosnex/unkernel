@@ -10,8 +10,9 @@
  * Guest ISA: AArch64, A64 instruction set, ARMv8.0-A user mode (EL0),
  * little-endian, with FP and AdvSIMD. No SVE, pointer authentication or
  * MTE; the PAC and BTI encodings in the hint space run as NOPs. The crypto
- * extensions, LSE atomics, SHA-512 and SHA-3 are optional features
- * (KW_ISA_*, below), enabled only when this build implements them.
+ * extensions, LSE atomics, SHA-512, SHA-3, JSCVT and the dot product are
+ * optional features (KW_ISA_*, below), enabled only when this build
+ * implements them.
  * .agents/a64.md lists which instructions are implemented; every other
  * encoding raises KW_EV_ILLEGAL.
  *
@@ -80,7 +81,7 @@
 extern "C" {
 #endif
 
-#define KW_ABI_VERSION 4
+#define KW_ABI_VERSION 6
 
 /*
  * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
@@ -192,7 +193,7 @@ uint32_t kw_abi_version(void);
 
 /*
  * Optional ISA features beyond ARMv8.0-A with FP and AdvSIMD, one bit each
- * (they map to the AT_HWCAP bits the kernel reports). Bits 8..63 are
+ * (they map to the AT_HWCAP bits the kernel reports). Bits 10..63 are
  * reserved. An instruction of a feature that is not implemented, or not
  * enabled, raises KW_EV_ILLEGAL like any other unknown encoding.
  * kw_isa_supported() says which ones this build implements.
@@ -207,6 +208,8 @@ uint32_t kw_abi_version(void);
 #define KW_ISA_SHA512	(1ULL << 6)	/* SHA512H, SHA512H2, SHA512SU0/1 (HWCAP_SHA512);
 					   needs KW_ISA_SHA2: kw_set_isa drops it without */
 #define KW_ISA_SHA3	(1ULL << 7)	/* EOR3, BCAX, RAX1, XAR (HWCAP_SHA3) */
+#define KW_ISA_JSCVT	(1ULL << 8)	/* FJCVTZS (HWCAP_JSCVT) */
+#define KW_ISA_DOTPROD	(1ULL << 9)	/* SDOT, UDOT, vector and by element (HWCAP_ASIMDDP) */
 
 /* The KW_ISA_* features this kwemu build implements. */
 uint64_t kw_isa_supported(void);

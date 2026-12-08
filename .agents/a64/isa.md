@@ -29,7 +29,7 @@ kernel never decodes an MRS.
   CRm = 2..7, any op2 (`idReg`): visible fields describe kwemu, hidden
   ones show Linux's safe values. ID_AA64PFR0_EL1 = 0x11 (FP and AdvSIMD
   without FP16), ID_AA64DFR0_EL1 = 6, ID_AA64MMFR0_EL1 =
-  0x00000111ff000000, ID_AA64ISAR0_EL1 from the enabled features (below),
+  0x00000111ff000000, ID_AA64ISAR0_EL1 and ID_AA64ISAR1_EL1 from the enabled features (below),
   every other register 0 (no RDM, PAuth, SB, LSE2, ...; AArch32 registers
   read 0). CRm = 1 and the rest of CRm = 0 are ILLEGAL (Linux sends
   SIGILL).
@@ -64,6 +64,10 @@ kernel never decodes an MRS.
 | CRC32 | CRC32 | CRC32 = 1 | CRC32B/H/W/X, CRC32C* |
 | LSE | ATOMICS | Atomic = 2 | LD<op>, SWP, CAS, CASP |
 | SHA3 | SHA3 | SHA3 = 1 | EOR3, BCAX, RAX1, XAR |
+| DOTPROD | ASIMDDP | DP = 1 | SDOT, UDOT (vector, by element) |
+
+JSCVT adds FJCVTZS. Its HWCAP is JSCVT (bit 13) and its ID field is
+ID_AA64ISAR1_EL1.JSCVT (1 when enabled).
 
 The architecture has no SHA-512 without SHA-256, so `kw_set_isa` keeps
 SHA512 only with SHA2: `kw.isa=-sha2` turns both off, `kw.isa=-sha512`
@@ -117,10 +121,12 @@ LDADD, LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN and SWP
 (`size 111 0 00 A R 1 Rs o3 opc 00 Rn Rt`, routed from ldst.zig: bit 24 =
 0, bit 21 = 1, bits 11..10 = 00), CAS (from excl.zig: o2 = 1, o1 = 1) and
 CASP (o2 = 0, o1 = 1, size 0x), every size and A/L variant; ST<op> is
-LD<op> with Rt = XZR. ILLEGAL: all of it while `.lse` is off; V = 1
-(FEAT_LSFE); o3 = 1 with opc != 000 (LDAPR, ST64B, LD64B, RCW); CAS/CASP
-with Rt2 != 11111; CASP with an odd Rs or Rt. Rs = 30 in CASP pairs x30
-with XZR.
+LD<op> with Rt = XZR. LDAPR, LDAPRB and LDAPRH (FEAT_LRCPC: o3 = 1, opc
+= 100, A = 1, R = 0, Rs = 11111) run as LDAR, whose ordering is stronger,
+also while `.lse` is off; ID_AA64ISAR1_EL1.LRCPC stays 0. ILLEGAL: the
+rest while `.lse` is off; V = 1 (FEAT_LSFE); o3 = 1 with any other opc !=
+000 (ST64B, LD64B, RCW); CAS/CASP with Rt2 != 11111; CASP with an odd Rs
+or Rt. Rs = 30 in CASP pairs x30 with XZR.
 
 - **Results**: LD<op>/SWP write the old value, zero-extended, to Rt; CAS
   writes it to Rs whether the compare passed or not (B and H forms compare
@@ -175,8 +181,8 @@ must check `has(s, .pmull)` itself).
   over the 16 state bytes, InvSubBytes the same between two affine maps,
   MixColumns on packed bytes, carry-less multiply `core.bitmanip.clmul`/
   `clmulh`, CRC32 folds each bit in with a mask (no table). The JIT's AES
-  reads core.aes's data-indexed tables: compiled AES is not constant-time
-  on the host.
+  reads core.aes's data-indexed tables and its CRC32 slicing tables:
+  compiled AES and CRC32 are not constant-time on the host.
 - **SHA-512** (ARMv8.2): SHA512H, SHA512H2, SHA512SU1 (`11001110 011 Rm 1
   0 00 opcode Rn Rd`, opcode 00..10) and SHA512SU0 (`11001110 11000000
   100000 Rn Rd`), the Arm ARM's pseudocode on two 64-bit halves. The rest
@@ -205,8 +211,9 @@ decode matches llvm-mc (`-mattr=+sha3`) over all of bits 23..10 of the
 ## AdvSIMD arithmetic
 
 Every ARMv8.0 instruction of the arithmetic classes, integer and FP,
-vector and scalar; v8.1+ (SQRDMLAH, DOT, FP16, FHM, FCMA, FRINTTS, BF16)
-is ILLEGAL, and FP16 FMOV in simd_move too. Each class decodes its integer
+vector and scalar, and SDOT/UDOT behind DOTPROD; the rest of v8.1+
+(SQRDMLAH, I8MM's USDOT/SUDOT, FP16, FHM, FCMA, FRINTTS, BF16) is
+ILLEGAL, and FP16 FMOV in simd_move too. Each class decodes its integer
 part and hands its FP part to one function in `simd_fp.zig` (the doc
 comment of each lists its instructions), which decodes the rest strictly
 (single and double; FCVTN/FCVTL also convert halves, with AHP).
@@ -221,6 +228,20 @@ comment of each lists its instructions), which decodes the rest strictly
   with Vn negated, FABD `abs(sub)`, FACGE/FACGT compare absolute values)
   and `simd_fp.Un` (FRINT*, FCVT*, SCVTF/UCVTF with `fbits`, estimates,
   compares with zero).
+- **Dot product** (ARMv8.2 FEAT_DotProd, `simd_int.dot`): SDOT and UDOT
+  vector (three same extra, `0 Q U 01110 10 0 Rm 1 0010 1 Rn Rd`) and by
+  element (`0 Q U 01111 10 L M Rm 1110 H 0 Rn Rd`: index H:L, Vm = M:Rm in
+  V0..V31). Each 32-bit lane adds the four products of its bytes (signed x
+  signed or unsigned x unsigned) and wraps; Q = 0 (.2S, .8B) zeroes the
+  upper half. Every other size, the scalar by-element form and the I8MM
+  neighbours (USDOT, SUDOT) are ILLEGAL. The JIT runs both inline with
+  wasm SIMD (a64/jit.md). KleidiAI's int4/int8 matmul kernels (OpenVINO's
+  compressed weights on Arm) and llama.cpp's dotprod CPU variants need it.
+  The gain is that those int4/int8 models load at all: llama.cpp then picks
+  its armv8.2 variant, which ties its armv8.0 one with SDOT inline and ran
+  at half its speed with SDOT as a call (Qwen3-0.6B Q4_0, 2026-11-30;
+  without wasm SIMD and with `--no-jit` not measured). `kw.isa=-dotprod`
+  keeps the armv8.0 behaviour.
 - Easy to get wrong: FRECPS/FRSQRTS are fused (FRSQRTS computes 1.5 + a *
   (b/2), halving an operand whose exponent allows it, since 3 + a*b may
   overflow where the result does not); the across-lanes reduction is
@@ -233,14 +254,19 @@ Tests: unit tests in `simd_int.zig`, `simd_arith.zig` (every same-size and
 two-reg misc op over all 8-bit operand pairs against an i128 reference,
 shifts over all counts, doubling multiplies on 16-bit boundaries) and
 `simd_fp.zig` (estimate tables, step known answers, reserved encodings);
-`simdtest.c`, `simdfptest.c`, `simdmovetest.c`; the simd fuzz (a64.md,
-Tests). 2026-11-17: 1.22M integer and 1.02M FP words drawn, legality
-identical to `qemu-aarch64 -cpu cortex-a53` for all of them, about 0.6M
-legal words run on both with no difference (FP also 21817 words under
-the wasm64 harness). The decode of simd_move and
+`simdtest.c`, `simdfptest.c`, `simdmovetest.c`, `dottest.c`; the simd
+fuzz (a64.md, Tests; it counts SDOT/UDOT, which its `-cpu cortex-a53`
+reference lacks, as expected legality differences and compares their
+results under qemu's default cpu). 2026-11-17: 1.22M integer and 1.02M
+FP words drawn, legality identical to `qemu-aarch64 -cpu cortex-a53` for
+all of them, about 0.6M legal words run on both with no difference (FP
+also 21817 words under the wasm64 harness). The decode of simd_move and
 simd_ldst matches llvm-mc (`-mattr=+neon`) over every encoding with bits
 31..10 free (2026-11-17). fptest's fuzz mode: 17M cases over 17 seeds
-against qemu, all identical.
+against qemu, all identical. The SDOT/UDOT decode matches llvm-mc
+(`-mattr=+v8a,+neon,+dotprod`) over 10752 words of three same extra and
+by element, vector and scalar: every Q, U, size, opcode, L, M and H, with
+Rd, Rn and Rm at 0, 31 and between (2026-11-30).
 
 ## Coverage tool
 

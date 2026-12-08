@@ -11,6 +11,7 @@ const t = std.testing;
 const c = @import("common.zig");
 const decode = @import("decode.zig");
 const mach = @import("machine.zig");
+const run_mod = @import("run.zig");
 const Machine = mach.Machine;
 const fpu = c.fpu;
 
@@ -442,6 +443,135 @@ test "a64 simd_move, simd_ldst: reserved encodings raise ILLEGAL" {
         m.regs.x[0] = 0x20000;
         m.regs.x[1] = 0x20000;
         m.code(0x10000, &.{w});
+        try t.expectEqual(@as(u32, mach.EV_ILLEGAL), m.run(10));
+        try t.expectEqual(@as(u64, w), m.cpu.ev.insn);
+    }
+}
+
+// ---- simd_arith: SDOT, UDOT (FEAT_DotProd) ----------------------------------------
+
+/// SDOT/UDOT written from the Arm ARM pseudocode: element e of Vd plus the
+/// four byte products of element e of Vn and of Vm (by element: element
+/// `idx` of Vm for every e), modulo 2^32; the upper half zeroed for Q = 0.
+fn refDot(d: u128, n: u128, m: u128, q: bool, u: bool, idx: ?usize) u128 {
+    const nb: [16]u8 = @bitCast(n);
+    const mb: [16]u8 = @bitCast(m);
+    var r: [4]u32 = @bitCast(d);
+    for (0..4) |e| {
+        if (!q and e >= 2) {
+            r[e] = 0;
+            continue;
+        }
+        var sum: i64 = r[e];
+        for (0..4) |k| {
+            const a = nb[4 * e + k];
+            const b = mb[4 * (idx orelse e) + k];
+            sum += if (u) @as(i64, a) * b else @as(i64, @as(i8, @bitCast(a))) * @as(i8, @bitCast(b));
+        }
+        r[e] = @truncate(@as(u64, @bitCast(sum)));
+    }
+    return @bitCast(r);
+}
+
+test "a64 simd_arith: SDOT, UDOT vector and by element against the pseudocode" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    var rng = std.Random.DefaultPrng.init(0xd07);
+    const r = rng.random();
+    const edges = [_]u8{ 0x00, 0x01, 0x7f, 0x80, 0x81, 0xff };
+    m.code(0x10000, &.{ 0, mach.svc0 }); // one code page, rewritten for each word
+    for (0..3000) |k| {
+        const q = r.boolean();
+        const u = r.boolean();
+        const byelem = k % 2 == 1;
+        // every register number, V16..V31 and aliased operands included
+        const rd: u32 = r.uintLessThan(u32, 32);
+        const rn: u32 = if (k % 7 == 0) rd else r.uintLessThan(u32, 32);
+        const rm: u32 = if (k % 11 == 0) rn else r.uintLessThan(u32, 32);
+        const idx: usize = r.uintLessThan(usize, 4);
+        const w: u32 = if (byelem)
+            0x0f80_e000 | (@as(u32, @intFromBool(q)) << 30) | (@as(u32, @intFromBool(u)) << 29) | (@as(u32, @intCast(idx & 1)) << 21) | (rm << 16) | (@as(u32, @intCast(idx >> 1)) << 11) | (rn << 5) | rd
+        else
+            0x0e80_9400 | (@as(u32, @intFromBool(q)) << 30) | (@as(u32, @intFromBool(u)) << 29) | (rm << 16) | (rn << 5) | rd;
+        for (0..32) |i| {
+            var b: [16]u8 = undefined;
+            for (&b) |*x| x.* = if (k % 3 == 0) edges[r.uintLessThan(usize, edges.len)] else r.int(u8);
+            m.regs.v[i] = @bitCast(b);
+        }
+        if (k < 8) { // all -128 or all 255, accumulators that wrap
+            const fill: u8 = if (k & 1 == 0) 0x80 else 0xff;
+            m.regs.v[rn] = @bitCast(@as([16]u8, @splat(fill)));
+            m.regs.v[rm] = m.regs.v[rn];
+            if (rd != rn and rd != rm) m.regs.v[rd] = @bitCast(@as([4]u32, @splat(0xffff_ff00)));
+        }
+        const before = m.regs.v;
+        const want = refDot(before[rd], before[rn], before[rm], q, u, if (byelem) idx else null);
+        std.mem.writeInt(u32, m.at(0x10000)[0..4], w, .little);
+        m.cpu.resetCache(); // drop the decoded block of the previous word
+        m.regs.pc = 0x10000;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+        for (0..32) |i| try t.expectEqual(if (i == rd) want else before[i], m.regs.v[i]);
+    }
+    // known answers: sdot v0.4s, v1.16b, v2.16b; udot v0.2s, v1.8b, v2.4b[3]
+    m.regs.v[0] = @bitCast(@as([4]u32, .{ 1, 2, 3, 0xffff_ffff }));
+    m.regs.v[1] = @bitCast(@as([16]u8, @splat(0x80)));
+    m.regs.v[2] = @bitCast(@as([16]u8, @splat(0x80)));
+    m.code(0x10000, &.{ 0x4e829420, mach.svc0 });
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expectEqual(@as(u128, @bitCast(@as([4]u32, .{ 65537, 65538, 65539, 65535 }))), m.regs.v[0]);
+    m.regs.v[0] = @bitCast(@as([4]u32, .{ 0xffff_ffff, 7, 9, 9 }));
+    m.regs.v[1] = @bitCast(@as([16]u8, @splat(0xff)));
+    m.regs.v[2] = @bitCast(@as([16]u8, .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 0xff }));
+    m.code(0x10000, &.{ 0x2fa2e820, mach.svc0 });
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expectEqual(@as(u128, @bitCast(@as([4]u32, .{ 261 * 255 - 1, 7 + 261 * 255, 0, 0 }))), m.regs.v[0]);
+}
+
+test "a64 simd_arith: SDOT, UDOT ILLEGAL while DOTPROD is off, reserved neighbours, ID_AA64ISAR0_EL1.DP" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const mrs_isar0: u32 = 0xd538_0600; // mrs x0, id_aa64isar0_el1
+    m.code(0x10000, &.{ mrs_isar0, mach.svc0 });
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expectEqual(@as(u64, 1), (m.regs.x[0] >> 44) & 0xf);
+    const dots = [_]u32{
+        0x4e829420, // sdot v0.4s, v1.16b, v2.16b
+        0x2e829420, // udot v0.2s, v1.8b, v2.8b
+        0x4f82e020, // sdot v0.4s, v1.16b, v2.4b[0]
+        0x6fbfebfe, // udot v30.4s, v31.16b, v31.4b[3]
+    };
+    for (0..32) |i| m.regs.v[i] = @as(u128, 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210) +% i;
+    const before = m.regs.v;
+    try t.expectEqual(c.implemented & ~c.featureBit(.dotprod), run_mod.setIsa(m.cpu, ~c.featureBit(.dotprod)));
+    for (dots) |w| {
+        m.code(0x11000, &.{ w, mach.svc0 });
+        try t.expectEqual(@as(u32, mach.EV_ILLEGAL), m.run(10));
+        try t.expectEqual(@as(u64, w), m.cpu.ev.insn);
+        try t.expectEqual(before, m.regs.v);
+    }
+    m.code(0x12000, &.{ mrs_isar0, mach.svc0 });
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expectEqual(@as(u64, 0), (m.regs.x[0] >> 44) & 0xf);
+    try t.expectEqual(c.implemented, run_mod.setIsa(m.cpu, std.math.maxInt(u64)));
+    for (dots) |w| {
+        m.code(0x13000, &.{ w, mach.svc0 });
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    }
+    const reserved = [_]u32{
+        0x4e429420, // three same extra opcode 0010, size 01
+        0x4ec29420, // size 11
+        0x4e029420, // size 00
+        0x4e829c20, // usdot v0.4s, v1.16b, v2.16b (FEAT_I8MM)
+        0x6e828420, // sqrdmlah v0.4s, v1.4s, v2.4s (FEAT_RDM)
+        0x4f42e020, // by element opcode 1110, size 01
+        0x4fc2e020, // by element opcode 1110, size 11
+        0x4f02f020, // sudot v0.4s, v1.16b, v2.4b[0] (FEAT_I8MM)
+        0x4f82f020, // usdot v0.4s, v1.16b, v2.4b[0] (FEAT_I8MM)
+        0x5f82e020, // scalar by element opcode 1110: unallocated
+        0x5e829420, // scalar three same extra opcode 0010, size 10: unallocated
+    };
+    for (reserved) |w| {
+        m.code(0x14000, &.{ w, mach.svc0 });
         try t.expectEqual(@as(u32, mach.EV_ILLEGAL), m.run(10));
         try t.expectEqual(@as(u64, w), m.cpu.ev.insn);
     }

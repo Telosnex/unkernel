@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The Options: one control per setting (config.ts) except ?simulate and
 // ?showcase, in groups that Settings (Settings.tsx) shows in its sections:
-// MachineOptions (CPUs, memory, worker thread, JIT, verbose boot, kernel
-// command line), DistroOptions (distro, safe mode), StorageOptions (data disk),
+// MachineOptions (CPUs, memory, swap, worker thread, JIT, verbose boot,
+// kernel command line), DistroOptions (distro, safe mode), StorageOptions (data disk),
 // NetworkOptions (Wisp), DisplayOptions (display, guest GL, guest Vulkan, sound) and
 // SessionOptions (suspend in the background, ask before closing); Tailscale's
 // are TailscaleSettings.tsx, on this file's controls. Reboot saves them in
@@ -29,7 +29,7 @@
 // values nextSettings() reads.
 import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactNode } from "react";
 import { AUTO_SUSPEND_CHOICES, autoSuspendLabel } from "../autosuspend.ts";
-import { DATA_SIZE_DEFAULT, DATA_SIZE_UNCAPPED, DEFAULT_CMDLINE, dataSizeCap, DEFAULT_DISTRO, DISTROS_OFFERED, GL_DISTROS, VK_DISTROS } from "../config.ts";
+import { DATA_SIZE_DEFAULT, DATA_SIZE_UNCAPPED, DEFAULT_CMDLINE, dataSizeCap, DEFAULT_DISTRO, DISTROS_OFFERED, GL_DISTROS, VK_DISTROS, ZRAM_AUTO_MAX_MIB, swapDefault, swapFileMiB } from "../config.ts";
 import { capitalize } from "../format.ts";
 import { KW } from "../kw.ts";
 import { useStore, type Options as Opts } from "../store.ts";
@@ -204,6 +204,18 @@ export function MachineOptions() {
 		note: n === cfg.memAutoMiB ? "auto" : undefined,
 	}));
 	const memValue = o.mem === String(cfg.memAutoMiB) ? "auto" : o.mem;
+	// Swap: its default follows the memory chosen; zswap's file needs the data disk.
+	const memNext = o.mem === "auto" ? cfg.memAutoMiB : Number(o.mem);
+	const swapDef = swapDefault(cfg.mobile, memNext) ?? "off";
+	const swapCur = o.swap === "auto" ? swapDef : o.swap;
+	const swaps = [
+		{ value: "zram", label: "zram", title: "a compressed RAM disk of half the memory" },
+		{ value: "zswap", label: "zswap + disk", title: "a swap file on the data disk behind zswap, a compressed cache in memory" },
+		{ value: "off", label: "Off", title: "no swap" },
+	];
+	const swapNote = cfg.swapWhy && swapCur === "zswap" && o.data !== "off" ? `This boot has no swap: ${cfg.swapWhy}.`
+		: swapCur === "zswap" && o.data === "off" ? "zswap swaps to a file on the data disk, which is off: no swap."
+		: `${swapCur === "zram" ? "A compressed RAM disk of half the memory." : swapCur === "zswap" ? `A ${mib(swapFileMiB(memNext, Number(o.datasize) || DATA_SIZE_DEFAULT))} file on the data disk (/data/swapfile), with recently swapped pages kept compressed in memory.` : "No swap."} The guest fits more than its memory, slower for what is swapped out. Default ${swapDef === "zram" ? "zram" : "off"} (${swapDef === "zram" ? (cfg.mobile ? "phones and tablets" : `up to ${mib(ZRAM_AUTO_MAX_MIB)} of memory`) : `more than ${mib(ZRAM_AUTO_MAX_MIB)} of memory`}).`;
 
 	// CPUs: 1, 2, 4, 8, 16 up to the host's threads, the host's threads themselves (the most
 	// there is to try), the suggested count and a ?cpus= that is none of them. Past the
@@ -234,6 +246,17 @@ export function MachineOptions() {
 				<Check id="opt-jit" name="jit" on="on" off="off" value={o.jit} label="JIT compiler" note="hot guest code to WebAssembly" />
 				<Check id="opt-verbose" name="verbose" on="keep" off="clear" value={o.verbose} label="Verbose boot" note="show all kernel messages" />
 			</Checks>
+			<fieldset className="flex flex-col gap-1.5">
+				<legend className="mb-1.5 text-[11.5px] text-faint">Swap</legend>
+				<div className="flex flex-wrap gap-x-5 gap-y-1" role="radiogroup" id="opt-swap">
+					{swaps.map((s) => (
+						<span key={s.value} title={s.title}>
+							<Radio id={`opt-swap-${s.value}`} name="swap" value={s.value} current={swapCur} label={`${s.label}${s.value === swapDef ? " (default)" : ""}`} />
+						</span>
+					))}
+				</div>
+				<small id="opt-swap-note" className="text-[11.5px] text-faint">{swapNote}</small>
+			</fieldset>
 			<Field label="Kernel command line" wide>
 				<input id="opt-append" name="append" type="text" autoCapitalize="off" autoComplete="off" spellCheck={false} placeholder={DEFAULT_CMDLINE}
 					value={o.append} onChange={onField} onKeyDown={enter} className="field h-8 px-2.5 text-[12.5px]" />

@@ -69,14 +69,15 @@
 	--wm-shadow: 0 4px 8px 3px rgb(0 0 0 / 15%), 0 1px 3px rgb(0 0 0 / 30%);
 	--wm-shadow-focus: 0 8px 12px 6px rgb(0 0 0 / 15%), 0 4px 4px rgb(0 0 0 / 30%);
 	/* The bars, at SystemUI's dp: the status bar 28 dp where the page has no top inset of its own, else a 24 dp row
-	   under the system's; the gesture navigation bar 24 dp, or the bottom inset where there is one. */
+	   under the system's; the gesture navigation bar 30 dp, or the bottom inset and 14 dp more where there is one
+	   (wider than SystemUI's 24 dp: a page's handle is harder to find with the finger than the system's). */
 	--tb-h: max(24px, calc(28px - var(--st)));
 	--tb-solid: var(--md-surface);
-	--dock-h: max(0px, calc(24px - var(--sb)));
+	--dock-h: max(14px, calc(30px - var(--sb)));
 	--m-icon: 56px;
 	accent-color: var(--md-primary);
 }
-:root[data-desktop="android"] #app.compact, :root[data-desktop="android"] #app { --dock-h: max(0px, calc(24px - var(--sb))); }
+:root[data-desktop="android"] #app.compact, :root[data-desktop="android"] #app { --dock-h: max(14px, calc(30px - var(--sb))); }
 :root[data-desktop="android"][data-theme="light"] {
 	/* Light scheme (ColorLightTokens). */
 	--md-primary: #6750a4; --md-on-primary: #fff; --md-primary-container: #eaddff; --md-on-primary-container: #21005d;
@@ -207,13 +208,13 @@
 	border-radius: 2px; background: var(--md-primary);
 }
 :root[data-desktop="android"] .m-app:has(.m-label)[data-running]::after { top: calc(var(--m-icon) + 2px); }
-/* A folder: a round plate (surface container, tinted) with its first four apps. */
+/* A folder: a round plate (surface container, tinted) with its first four apps, each filling its square cell. */
 :root[data-desktop="android"] .m-folder-icon {
-	display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 3px; padding: 9px;
+	display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; place-items: stretch; gap: 3px; padding: 9px;
 	background: var(--md-surface-container-high); box-shadow: 0 1px 3px rgb(0 0 0 / 25%);
 }
 :root[data-desktop="android"] .m-folder-icon > .m-mini:nth-child(n + 5) { display: none; }
-:root[data-desktop="android"] .m-mini { display: grid; place-items: center; border-radius: 50%; background: linear-gradient(160deg, var(--c0), var(--c1)); color: #fff; }
+:root[data-desktop="android"] .m-mini { display: grid; place-items: center; min-width: 0; min-height: 0; border-radius: 50%; background: linear-gradient(160deg, var(--c0), var(--c1)); color: #fff; }
 :root[data-desktop="android"] .m-mini > .m-glyph { width: 58%; height: 58%; }
 :root[data-desktop="android"] .m-mini .m-glyph-text { font-size: 8px; }
 :root[data-desktop="android"] .m-ring { position: absolute; inset: -4px; width: calc(100% + 8px); height: calc(100% + 8px); }
@@ -257,7 +258,8 @@
 @keyframes md-fade { from { opacity: 0; } }
 @keyframes md-grow { from { opacity: 0; transform: scale(.8); } }
 
-/* ---- the gesture navigation handle (mobile/HomeBar.tsx; SystemUI: 108 x 4 dp, 10 dp from the bottom) ---- */
+/* ---- the gesture navigation handle (mobile/HomeBar.tsx; SystemUI: 108 x 4 dp): its target is most of the
+   bar's width and 10 px over the window above it (the window's last row stays the window's) ---- */
 :root[data-desktop="android"] #dock.m-homebar {
 	position: relative; z-index: var(--z-topbar); display: flex; justify-content: center; align-items: flex-end; padding: 0 0 var(--sb);
 	background: var(--md-surface); transition: background-color .3s var(--md-emphasized);
@@ -265,9 +267,10 @@
 :root[data-desktop="android"] #dock.m-homebar[data-home], :root[data-desktop="android"] #dock.m-homebar[data-switcher],
 :root[data-desktop="android"] #app:not(.compact) #dock.m-homebar { background: transparent; }
 :root[data-desktop="android"] .m-handle-hit {
-	position: absolute; left: 50%; bottom: 0; width: min(240px, 64%); height: calc(var(--dock-h) + var(--sb) + 16px); transform: translateX(-50%);
-	display: flex; align-items: flex-end; justify-content: center; padding-bottom: calc(var(--sb) + 10px);
-	/* 10 dp from the bottom (navigation_handle_bottom) in a 24 dp bar. */ touch-action: none; cursor: grab;
+	position: absolute; left: 50%; bottom: 0; width: min(420px, calc(100% - 32px)); height: calc(var(--dock-h) + var(--sb) + 10px); transform: translateX(-50%);
+	display: flex; align-items: flex-end; justify-content: center; padding-bottom: calc(var(--sb) + (var(--dock-h) - 4px) / 2);
+	touch-action: none; cursor: grab;
+	-webkit-touch-callout: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent;
 }
 :root[data-desktop="android"] .m-handle { width: 108px; height: 4px; border-radius: 2px; background: var(--md-on-surface); opacity: .85; transition: width .35s var(--md-spring-fast), height .35s var(--md-spring-fast); }
 :root[data-desktop="android"] #dock.m-homebar:is([data-home], [data-switcher]) .m-handle, :root[data-desktop="android"] #app:not(.compact) .m-handle { background: #fff; }

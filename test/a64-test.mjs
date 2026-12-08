@@ -41,6 +41,7 @@ const cases = [
   { guest: "simdtest", args: [], status: 0 },
   { guest: "fptest", args: [], status: 0 },
   { guest: "simdfptest", args: [], status: 0 },
+  { guest: "dottest", args: [], status: 0 },
   { guest: "bench", args: ["200000", "2", "20"], status: 0 },
   { guest: "kbench", args: ["interp", "2"], status: 0 },
 ];

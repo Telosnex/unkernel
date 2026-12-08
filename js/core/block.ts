@@ -10,9 +10,12 @@
 // wasm_driver_block_reap() and WASM_IRQ_BLOCK is raised. The host only
 // touches kernel memory while the kernel is suspended (any JSPI import), and
 // the request's pages stay pinned until the kernel reaps it. On an SMP
-// kernel every request comes through CPU 0 (kwblk hands other CPUs'
-// requests to it), so this runs in CPU 0's thread while the other CPUs
-// may run on, as beside a DMA engine.
+// kernel requests come through CPU 0 (kwblk hands other CPUs' requests to
+// it), so this runs in CPU 0's thread while the other CPUs may run on, as
+// beside a DMA engine; except reads of a disk whose directRead() says how
+// any thread of the process can read it (a read-only file on Node): the
+// disk gets F_ANY_CPU, and another CPU's host reads it itself
+// (DirectBlocks, in core/cpu.ts), with no hop through CPU 0.
 //
 // Backends (all share one interface, BlockDevice):
 //   * FileDisk (node/disk.ts): a disk image file, pread/pwrite (Node).
@@ -54,8 +57,13 @@ export const IRQ_BLOCK = 3;
 
 const OP_READ = 0, OP_WRITE = 1, OP_FLUSH = 2, OP_DISCARD = 3, OP_WRITE_ZEROES = 4;
 export const F_RO = 1, F_FLUSH = 2, F_DISCARD = 4, F_WRITE_ZEROES = 8;
+/** Reads may be submitted on any CPU (BlockDevice.directRead; kwblk.c, KWBLK_F_ANY_CPU). */
+export const F_ANY_CPU = 16;
+/** A CPU other than 0 cannot serve the request here: kwblk hands it to CPU 0 (KWBLK_SUBMIT_DEFER). */
+export const SUBMIT_DEFER = 2;
 const EIO = 5, EROFS = 30, ENODEV = 19, EOPNOTSUPP = 95;
-const MAX_DEVS = 16;
+/** The most disks the kernel takes (KWBLK_MAX_DEVS): /dev/wda to /dev/wdp. */
+export const MAX_DEVS = 16;
 
 // struct kwblk_req (packed): dev u32 @0, op u32 @4, sector u64 @8, bytes u64 @16,
 // nr_segs u32 @24, status s32 @28, segs[] {addr u64, len u64} @32.
@@ -97,6 +105,15 @@ export interface BlockDevice {
 	/** A save in flight, if any (CowDisk): requestSync() waits for it when the kernel is not running. */
 	readonly saving?: Promise<void> | null;
 	/**
+	 * How another thread of this process can read the disk synchronously
+	 * (structured-cloneable), or undefined. Only for content that nothing
+	 * changes while the kernel runs. On an SMP kernel the other CPUs' hosts
+	 * then read it themselves, if their platform can open it
+	 * (CpuHooks.openDirectRead; Node: a read-only FileDisk's descriptor).
+	 * Those reads bypass read().
+	 */
+	directRead?(): DirectReadSpec | undefined;
+	/**
 	 * Snapshot support: which disk this is and its write generation now.
 	 * Throws if the disk cannot be part of a snapshot (its writes live only
 	 * in this process's memory). A disk without it cannot be in a snapshot.
@@ -123,7 +140,11 @@ export interface DiskSnapshotState {
 	stamp?: string;
 }
 
-/** Block I/O counters of one kernel (Kernel.block.stats). */
+/**
+ * Block I/O counters of one kernel: stats().block, BlockHost.allStats().
+ * BlockHost.stats alone counts only what CPU 0's host served (its direct is
+ * always 0).
+ */
 export interface BlockStats {
 	reads: number;
 	writes: number;
@@ -132,6 +153,73 @@ export interface BlockStats {
 	async: number;
 	bytesRead: number;
 	bytesWritten: number;
+	/** Of the reads, those another CPU's host served itself (F_ANY_CPU). */
+	direct: number;
+}
+
+/** BlockDevice.directRead(): how another thread opens the disk (Node: "fd", a file descriptor of this process). */
+export type DirectReadSpec = { kind: "fd"; fd: number };
+
+/** A disk another CPU's host may read itself (CpuInit.blocks). */
+export interface DirectDisk {
+	dev: number;
+	size: number;
+	spec: DirectReadSpec;
+}
+
+/** Fill `views` from byte offset `off`, synchronously. */
+export type DirectReader = (off: number, views: Uint8Array[]) => void;
+
+/** Words of a CPU's direct-read counters (DirectBlocks.counters): reads, bytes. */
+export const DIRECT_COUNTER_WORDS = 2;
+
+/**
+ * wasm_driver_block_submit on a CPU other than 0: reads of the disks in
+ * CpuInit.blocks that this platform can open, synchronously; anything else
+ * is SUBMIT_DEFER, which kwblk hands to CPU 0. Counts into `counters`
+ * (a SharedArrayBuffer that CPU 0's BlockHost sums).
+ */
+export class DirectBlocks {
+	readers = new Map<number, { size: number; read: DirectReader }>();
+	counters?: Float64Array;
+
+	constructor(disks: DirectDisk[] = [], open?: (spec: DirectReadSpec) => DirectReader | undefined, counters?: Float64Array) {
+		this.counters = counters;
+		if (!open) return;
+		for (const d of disks) {
+			const read = open(d.spec);
+			if (read) this.readers.set(d.dev, { size: d.size, read });
+		}
+	}
+
+	submit(dv: DataView, u8: Uint8Array, reqPtr: bigint, log: (msg: string) => void): number {
+		const p = Number(reqPtr);
+		const dev = dv.getUint32(p, true);
+		const r = this.readers.get(dev);
+		if (!r || dv.getUint32(p + 4, true) !== OP_READ) return SUBMIT_DEFER;
+		const off = Number(dv.getBigUint64(p + 8, true)) * 512;
+		const bytes = Number(dv.getBigUint64(p + 16, true));
+		if (off + bytes > r.size) return -EIO;
+		const nseg = dv.getUint32(p + 24, true);
+		const views: Uint8Array[] = [];
+		for (let i = 0; i < nseg; i++) {
+			const a = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i, true));
+			const l = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i + 8, true));
+			views.push(u8.subarray(a, a + l));
+		}
+		// Counted before the read, as BlockHost counts its own: failed reads too.
+		if (this.counters) {
+			this.counters[0]!++;
+			this.counters[1]! += bytes;
+		}
+		try {
+			r.read(off, views);
+		} catch (e) {
+			log(`[host] block: wd${String.fromCharCode(97 + dev)} read @${off}+${bytes}: ${(e as Error)?.message ?? e}`);
+			return -EIO;
+		}
+		return 0;
+	}
 }
 
 /** Copy a contiguous buffer into a list of memory views (scatter). */
@@ -164,6 +252,8 @@ export class BlockHost {
 	done: bigint[];
 	inflight: number;
 	stats: BlockStats;
+	/** The other CPUs' direct-read counters (DirectBlocks), in the order they started. */
+	directCounters: Float64Array[] = [];
 
 	/**
 	 * @param kernel  the Kernel (needs dv(), u8(), irqAddr, wake(), log)
@@ -174,7 +264,28 @@ export class BlockHost {
 		this.disks = disks.slice(0, MAX_DEVS);
 		this.done = [];
 		this.inflight = 0;
-		this.stats = { reads: 0, writes: 0, flushes: 0, discards: 0, async: 0, bytesRead: 0, bytesWritten: 0 };
+		this.stats = { reads: 0, writes: 0, flushes: 0, discards: 0, async: 0, bytesRead: 0, bytesWritten: 0, direct: 0 };
+	}
+
+	/** The disks other CPUs may read themselves (CpuInit.blocks). */
+	directDisks(): DirectDisk[] {
+		const out: DirectDisk[] = [];
+		this.disks.forEach((d, dev) => {
+			const spec = d.directRead?.();
+			if (spec) out.push({ dev, size: d.size, spec });
+		});
+		return out;
+	}
+
+	/** stats with the other CPUs' direct reads added. */
+	allStats(): BlockStats {
+		const s = { ...this.stats };
+		for (const c of this.directCounters) {
+			s.direct += c[0]!;
+			s.reads += c[0]!;
+			s.bytesRead += c[1]!;
+		}
+		return s;
 	}
 
 	imports(): Record<string, unknown> {
@@ -187,6 +298,7 @@ export class BlockHost {
 				const p = Number(info);
 				let flags = d.flags ?? 0;
 				if (d.readOnly) flags |= F_RO;
+				if (d.directRead?.()) flags |= F_ANY_CPU;
 				dv.setBigUint64(p, BigInt(d.size), true);
 				dv.setUint32(p + 8, flags, true);
 				dv.setUint32(p + 12, d.blockSize ?? 512, true);
@@ -1001,11 +1113,20 @@ export interface DistroHeader {
 
 const HEADER_MAGIC = "KWDISTRO";
 
-/** The total size in a 206 response's Content-Range. */
-const totalOf = (r: Response): number | undefined => {
-	const m = /\/(\d+)\s*$/.exec(r.headers.get("content-range") ?? "");
-	return m ? Number(m[1]) : undefined;
-};
+/**
+ * The total size in a 206 response to a Range request for [start, end),
+ * after checking that its Content-Range is that interval (cut at the end of
+ * the image), so that no other part of the image is kept as this one.
+ */
+function rangeSize(r: Response, start: number, end: number, url: string): number {
+	const header = r.headers.get("content-range");
+	const m = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(header ?? "");
+	const size = Number(m?.[3]);
+	if (r.status === 206 && m && Number.isSafeInteger(size) && size > start &&
+		Number(m[1]) === start && Number(m[2]) === Math.min(end, size) - 1) return size;
+	void r.body?.cancel().catch(() => {});
+	throw new Error(`${url}: range ${start}-${end - 1}: HTTP ${r.status}, Content-Range ${header ?? "missing"}`);
+}
 
 /** The distro header at offset 0 of an image, or null (none, another version, or another size than `size`). */
 export function readDistroHeader(head: Uint8Array, size?: number): DistroHeader | null {
@@ -1044,6 +1165,19 @@ export interface HttpBaseOptions {
 	 * images' blocks. Default false.
 	 */
 	strict?: boolean;
+	/**
+	 * Hold ranges to the image's size only, never to the ETag or
+	 * Last-Modified open() saw, also with `strict` (which then checks the
+	 * size alone), and use the HTTP cache in its default mode. For hosts
+	 * whose edge nodes give one file different validators: GitHub Pages'
+	 * ETag is its unpack time, which can differ by a second between nodes,
+	 * so a range from another node failed although its bytes were the same.
+	 * A changed image of the same size then goes unnoticed (safe when the
+	 * URL names one build, such as a content hash in the file name), and the
+	 * image's identity (snapshots, saved overlays) leaves the validator out.
+	 * Default false.
+	 */
+	ignoreValidator?: boolean;
 	/**
 	 * Fetch the first `prefetch` bytes right after open(), in one streaming
 	 * request (the image's size: one plain GET of the whole image, which
@@ -1117,23 +1251,22 @@ export class HttpBase implements DiskBase {
 	 * prefetch, if any, starts (see HttpBaseOptions.prefetch), and the
 	 * background tier waits for its turn (HttpBaseOptions.background).
 	 */
-	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, prefetch, background, log }: HttpBaseOptions = {}): Promise<HttpBase> {
+	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, log }: HttpBaseOptions = {}): Promise<HttpBase> {
 		// The one request that asks the server (a cached copy is revalidated):
 		// its validator is what every later, cached response is held to.
 		const r = await fetch(url, { headers: { range: `bytes=0-${chunkSize - 1}` }, cache: "no-cache" });
 		if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
-		const cr = r.headers.get("content-range");
-		const m = cr && /\/(\d+)\s*$/.exec(cr);
-		if (r.status !== 206 || !m) {
+		if (r.status !== 206) {
 			void r.body?.cancel().catch(() => {});
 			throw new Error(`${url}: server does not support Range requests`);
 		}
+		const size = rangeSize(r, 0, chunkSize, url);
 		const head = new Uint8Array(await r.arrayBuffer());
 		const b = new HttpBase();
 		b.url = url;
-		b.size = Number(m[1]);
+		b.size = size;
 		if (log) b.log = log;
-		const validator = r.headers.get("etag") ?? r.headers.get("last-modified") ?? "";
+		const validator = ignoreValidator ? "" : r.headers.get("etag") ?? r.headers.get("last-modified") ?? "";
 		b.identity = `${url} ${b.size} ${validator}`;
 		if (strict) b.validator = validator;
 		b.#seen = validator;
@@ -1142,14 +1275,8 @@ export class HttpBase implements DiskBase {
 		b.#aheadMax = readAhead ? Math.max(1, Math.floor(readAhead / chunkSize)) : 0;
 		b.stats.requests++;
 		b.stats.bytes += head.length;
-		if (head.length === Math.min(chunkSize, b.size)) {
-			let c0 = head;
-			if (c0.length < chunkSize) {
-				c0 = new Uint8Array(chunkSize);
-				c0.set(head);
-			}
-			b.chunks.set(0, c0);
-		}
+		// A body of another length than its Content-Range is not kept (read again lazily).
+		if (head.length === Math.min(chunkSize, b.size)) b.#put(0, head);
 		b.header = readDistroHeader(head, b.size);
 		const n = prefetch === false ? 0 : Math.min(b.size, Math.max(0, prefetch ?? b.header?.prefetch ?? 0));
 		const boot = n > 0 ? b.#prefetch(n, validator) : Promise.resolve();
@@ -1304,9 +1431,7 @@ export class HttpBase implements DiskBase {
 			if (ahead) this.stats.aheadRequests++;
 			else this.stats.lazyRequests++;
 			const r = await this.#get({ range: `bytes=${start}-${end - 1}` }, (r) => {
-				if (r.status !== 206) throw new Error(`${this.url}: ${what}: HTTP ${r.status}`);
-				if (this.validator !== null || this.#seen)
-					this.#check(r, totalOf(r) ?? -1, what, this.validator ?? this.#seen);
+				this.#check(r, rangeSize(r, start, end, this.url), what, this.validator ?? this.#seen);
 			});
 			if (!r.body) throw new Error(`${this.url}: ${what}: no response body`);
 			reader = r.body.getReader();
@@ -1439,8 +1564,7 @@ export class HttpBase implements DiskBase {
 					const len = r.headers.get("content-encoding") ? null : r.headers.get("content-length");
 					this.#check(r, len === null ? undefined : Number(len), "GET", validator);
 				} else {
-					if (r.status !== 206) throw new Error(`HTTP ${r.status}`);
-					this.#check(r, totalOf(r) ?? -1, `${what} ${from}-${to - 1}`, validator);
+					this.#check(r, rangeSize(r, from, to, this.url), `${what} ${from}-${to - 1}`, validator);
 				}
 			});
 			if (!r.body) throw new Error("no response body");

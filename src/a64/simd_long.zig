@@ -10,10 +10,11 @@
 //!    SQDMULL;
 //!  - by element (`0 Q U 01111 size L M Rm opcode H 0 Rn Rd`): MUL, MLA,
 //!    MLS, [SU]MULL, [SU]MLAL, [SU]MLSL, SQDMULL, SQDMLAL, SQDMLSL, SQDMULH,
-//!    SQRDMULH; scalar SQDMULL, SQDMLAL, SQDMLSL, SQDMULH, SQRDMULH. A
-//!    by-element op is the vector op with the element broadcast as Vm.
-//! FMLA, FMLS, FMUL, FMULX (by element) are simd_fp.zig's; the v8.1+
-//! by-element ops (SQRDMLAH, SQRDMLSH, SDOT, UDOT, FMLAL, ...) are ILLEGAL.
+//!    SQRDMULH, and SDOT, UDOT behind the DOTPROD feature; scalar SQDMULL,
+//!    SQDMLAL, SQDMLSL, SQDMULH, SQRDMULH. A by-element op is the vector op
+//!    with the element broadcast as Vm.
+//! FMLA, FMLS, FMUL, FMULX (by element) are simd_fp.zig's; the other v8.1+
+//! by-element ops (SQRDMLAH, SQRDMLSH, SUDOT, USDOT, FMLAL, ...) are ILLEGAL.
 
 const std = @import("std");
 const c = @import("common.zig");
@@ -153,6 +154,7 @@ pub fn indexed(s: c.St, inst: u32, sc: bool) c.Exit {
     const size: u2 = @intCast(c.bits(inst, 23, 22));
     const opcode = c.bits(inst, 15, 12);
     if (opcode == 0b0001 or opcode == 0b0101 or opcode == 0b1001) return fp.indexed(s, inst);
+    if (opcode == 0b1110 and !sc) return dotIndexed(s, inst);
     const Kind = union(enum) { same: si.Op2, long: LOp };
     const kind: Kind = switch (opcode) {
         0b0000 => if (u and !sc) .{ .same = .mla } else return c.ill(s, inst),
@@ -166,7 +168,7 @@ pub fn indexed(s: c.St, inst: u32, sc: bool) c.Exit {
         0b1011 => if (!u) .{ .long = .sqdmull } else return c.ill(s, inst),
         0b1100 => if (!u) .{ .same = .sqdmulh } else return c.ill(s, inst),
         0b1101 => if (!u) .{ .same = .sqrdmulh } else return c.ill(s, inst), // U = 1: SQRDMLAH (v8.1)
-        else => return c.ill(s, inst), // DOT (v8.2), SQRDMLSH (v8.1), FMLAL (FP16)
+        else => return c.ill(s, inst), // SQRDMLSH (v8.1), SUDOT/USDOT (I8MM), FMLAL (FP16)
     };
     // H: index H:L:M, Vm in V0..V15; S: index H:L, Vm in V0..V31
     const h: u32 = @intFromBool(c.bit(inst, 11));
@@ -186,5 +188,17 @@ pub fn indexed(s: c.St, inst: u32, sc: bool) c.Exit {
     };
     c.setVq(s, d, r);
     si.setQc(s, qc);
+    return .next;
+}
+
+/// SDOT (U = 0), UDOT (U = 1) by element (`0 Q U 01111 size L M Rm 1110 H 0
+/// Rn Rd`, size 10, FEAT_DotProd): the 32-bit element H:L of Vm (M:Rm, any
+/// of V0..V31) as the four bytes of every lane.
+fn dotIndexed(s: c.St, inst: u32) c.Exit {
+    if (c.bits(inst, 23, 22) != 2 or !c.has(s, .dotprod)) return c.ill(s, inst);
+    const index = (@as(usize, @intFromBool(c.bit(inst, 11))) << 1) | @intFromBool(c.bit(inst, 21));
+    const m = si.bcast(c.vq(s, c.bits(inst, 20, 16)), 2, index);
+    const d = c.rd(inst);
+    c.setVq(s, d, si.dot(c.vq(s, c.rn(inst)), m, c.vq(s, d), !c.bit(inst, 29), if (c.bit(inst, 30)) 4 else 2));
     return .next;
 }

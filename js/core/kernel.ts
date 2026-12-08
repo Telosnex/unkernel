@@ -32,7 +32,7 @@
 // (console-ring.ts), read by the owner in worker mode with the shared
 // transport (KernelConfig.consoleRing) and by this host otherwise.
 
-import { BlockHost, type BlockDevice, type DiskSnapshotState } from "./block.ts";
+import { BlockHost, DIRECT_COUNTER_WORDS, type BlockDevice, type DiskSnapshotState } from "./block.ts";
 import { ConsoleRing, ConsoleRingReader, newConsoleRing, type ConsoleFull } from "./console-ring.ts";
 import { ConsoleOrder, MAX_CPUS, type CpuBlocker, type CpuEndpoint, type CpuInit, type CpuLimit, type CpuLimitReason, type CpuMessage } from "./cpu.ts";
 import { DisplayHost, type DisplayMode, type DisplayOption } from "./display.ts";
@@ -380,6 +380,8 @@ export class Kernel {
 	onStage: (stage: BootStage, detail?: MemoryStage | ExitResult) => void;
 	/** Settles with the first exit (halt, panic, trap, fatal, stop). */
 	exited: Promise<ExitResult>;
+	/** Aborted at the exit ("the kernel has ended (reason)"); a held snapshot's hold gets a signal tied to it until it decides. */
+	exitSignal: AbortSignal;
 	/** Record the exit (the first one wins). */
 	exit!: (res: ExitResult) => void;
 	/** The exit, once there is one. */
@@ -422,6 +424,8 @@ export class Kernel {
 	retFromFork!: (prev: bigint, next: bigint) => Promise<unknown>;
 	/** performance.now() at kernel entry. */
 	bootTime = 0;
+	/** Resumed from a snapshot (KernelConfig.restore, which boot() lets go once loaded). */
+	restored = false;
 	/** Polled from the clock import, if set (KernelPoller). */
 	poller: KernelPoller | null = null;
 	/** The kernel build: its linux_banner (compile time and build number), once instantiated. */
@@ -456,6 +460,13 @@ export class Kernel {
 	secondaries: CpuEndpoint[] = [];
 	/** Their JIT hosts' counters (CpuInit.jitMirror), in the order they started. */
 	jitMirrors: Float64Array[] = [];
+	/**
+	 * The other CPUs' threads before the kernel starts them (startCpu()):
+	 * instantiated, each waiting on its CpuInit.go.
+	 */
+	standby = new Map<number, { ep: CpuEndpoint; jitMirror: Float64Array; blockCounters: Float64Array; go: Int32Array }>();
+	/** Standby threads dropped after they failed: their later messages are ignored. */
+	abandoned = new WeakSet<CpuEndpoint>();
 	/** With more than one CPU: the console ring every CPU writes (console-ring.ts). */
 	conRing: ConsoleRing | null = null;
 	/** What a full ring makes a CPU do: "wait" when another thread reads it, else this host reads it. */
@@ -502,6 +513,9 @@ export class Kernel {
 			try { this.onStage("exit", res); } catch {}
 			r(res);
 		}));
+		const exit = new AbortController();
+		this.exitSignal = exit.signal;
+		void this.exited.then((res) => exit.abort(new Error(`the kernel has ended (${res.reason})`)));
 		this.stats = { switches: 0, idles: 0, yields: 0 };
 		this.block = new BlockHost(this, opts.disks ?? []);
 		const smp = WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_cpu_start");
@@ -557,6 +571,8 @@ export class Kernel {
 			this.vsock.close();
 			this.shm.close();
 			for (const c of this.secondaries) c.terminate();
+			for (const c of this.standby.values()) c.ep.terminate();
+			this.standby.clear();
 		});
 		this.exports = undefined;
 		this.irqAddr = undefined;
@@ -646,35 +662,87 @@ export class Kernel {
 		if (this.clockEpoch) this.clockEpoch[0] = performance.timeOrigin - this.wasi.monoOffset;
 	}
 
-	/** wasm_cpu_start(cpu, idle): start a secondary CPU's thread. */
+	/**
+	 * wasm_cpu_start(cpu, idle): start a secondary CPU's thread, or let its
+	 * waiting one run. A thread takes tens of milliseconds to start (a
+	 * worker's isolate and its script), and the kernel brings its CPUs up
+	 * one after another, each waiting for the last: the first one asked
+	 * for starts the threads of the CPUs after it too, which instantiate
+	 * the module and wait on their CpuInit.go for their turn. One that
+	 * cannot start then is started at its turn.
+	 */
 	startCpu(cpu: number, idle: bigint): number {
-		const spawn = this.opts.spawnCpu;
-		if (!spawn || cpu < 1 || cpu >= this.cpus || this.result) return -ENOSYS;
+		if (!this.opts.spawnCpu || cpu < 1 || cpu >= this.cpus || this.result) return -ENOSYS;
+		if (!this.secondaries.length && !this.standby.size) {
+			for (let c = cpu + 1; c < this.cpus; c++) {
+				const go = new Int32Array(new SharedArrayBuffer(16));
+				const started = this.spawnCpuThread(c, 0n, go, false);
+				if (started) this.standby.set(c, { ...started, go });
+			}
+		}
+		let waiting = this.standby.get(cpu);
+		if (waiting) {
+			this.standby.delete(cpu);
+			new BigInt64Array(waiting.go.buffer)[1] = idle;
+			// 2: the thread failed while it waited (cpu.ts), its message maybe still on its way.
+			if (Atomics.compareExchange(waiting.go, 0, 0, 1) === 0) Atomics.notify(waiting.go, 0);
+			else {
+				this.abandoned.add(waiting.ep);
+				waiting.ep.terminate();
+				this.log(`[host] the waiting thread of CPU ${cpu} failed; starting it afresh`);
+				waiting = undefined;
+			}
+		}
+		const started = waiting ?? this.spawnCpuThread(cpu, idle, undefined, true);
+		if (!started) return -ENOSYS;
+		this.secondaries.push(started.ep);
+		this.jitMirrors.push(started.jitMirror);
+		this.block.directCounters.push(started.blockCounters);
+		return 0;
+	}
+
+	/** Start CPU `cpu`'s thread (Platform.spawnCpu); undefined, logged, if the platform cannot. */
+	spawnCpuThread(cpu: number, idle: bigint, go: Int32Array | undefined, log: boolean): { ep: CpuEndpoint; jitMirror: Float64Array; blockCounters: Float64Array } | undefined {
+		const spawn = this.opts.spawnCpu!;
 		const flag = this.exports?.__wasm_init_memory_flag;
 		const jitMirror = new Float64Array(new SharedArrayBuffer(JIT_MIRROR_WORDS * 8));
+		const blockCounters = new Float64Array(new SharedArrayBuffer(DIRECT_COUNTER_WORDS * 8));
 		let ep: CpuEndpoint;
 		try {
 			ep = spawn({
-				cpu, idle, module: this.opts.module, memory: this.memory, cpus: this.cpus,
+				cpu, idle, go, module: this.opts.module, memory: this.memory, cpus: this.cpus,
 				initFlag: flag instanceof WebAssembly.Global ? Number(flag.value) : 0,
 				irqWord0: this.irqAddr ?? 0,
 				epochMs: performance.timeOrigin - this.wasi.monoOffset, clock: this.sharedClock(),
 				// A restored kernel starts its CPUs only to resume them (__kw_resume).
-				resume: !!this.opts.restore,
+				resume: this.restored,
 				jit: this.jit.stats.enabled, memory64: this.memory64, jitMirror,
 				console: this.conRing!.buffer, consoleFull: this.conReader ? "post" : "wait",
+				blocks: this.block.directDisks(), blockCounters,
 			});
 		} catch (e) {
-			this.log(`[host] cannot start CPU ${cpu}: ${(e as Error)?.message ?? e}`);
-			return -ENOSYS;
+			if (log) this.log(`[host] cannot start CPU ${cpu}: ${(e as Error)?.message ?? e}`);
+			return undefined;
 		}
-		this.secondaries.push(ep);
-		this.jitMirrors.push(jitMirror);
+		// A thread still waiting for its turn (the kernel may never ask for its
+		// CPU: maxcpus=) is dropped when it fails, and its CPU starts afresh at its turn.
+		const dropped = (msg: string) => {
+			if (this.abandoned.has(ep)) return true;
+			if (this.standby.get(cpu)?.ep !== ep) return false;
+			this.standby.delete(cpu);
+			this.abandoned.add(ep);
+			ep.terminate();
+			this.log(`[host] dropped the waiting thread of ${msg}`);
+			return true;
+		};
 		ep.listen({
-			message: (m) => this.onCpuMessage(m),
-			error: (e) => this.fatal(`CPU ${cpu}: ${errorText(e)}`),
+			message: (m) => { if (m.t !== "fatal" || !dropped(m.msg)) this.onCpuMessage(m); },
+			error: (e) => {
+				const msg = `CPU ${cpu}: ${errorText(e)}`;
+				if (!dropped(msg)) this.fatal(msg);
+			},
 		});
-		return 0;
+		return { ep, jitMirror, blockCounters };
 	}
 
 	/**
@@ -1035,6 +1103,14 @@ export class Kernel {
 			w.reject(new Error(`snapshot: ${busy.join(", ")} in flight`));
 			return -EBUSY;
 		}
+		// The memory first: a copy that cannot be allocated refuses the snapshot before any disk is sealed.
+		let copy: { memory: Uint8Array; freeBytes: number };
+		try {
+			copy = copySnapshotMemory(this.u8(), freeBits ? this.u8().subarray(Number(freeMap), Number(freeMap) + Math.ceil(Number(freeBits) / 8)) : null, Number(freeBits ?? 0));
+		} catch (e) {
+			w.reject(new Error(`snapshot: the memory could not be copied (${(e as Error)?.message ?? e})`));
+			return -EBUSY;
+		}
 		// The disks' content at this point (no request in flight) becomes
 		// durable; their next writes start a new generation.
 		const sealed: Array<{ state: DiskSnapshotState; done: Promise<void> }> = [];
@@ -1049,7 +1125,7 @@ export class Kernel {
 		pending.reduce((off, c) => (input.set(c, off), off + c.length), 0);
 		const snap: KernelSnapshot = {
 			version: 1, fingerprint: this.fingerprint, cpus: this.cpus, memory64: this.memory64,
-			...copySnapshotMemory(this.u8(), freeBits ? this.u8().subarray(Number(freeMap), Number(freeMap) + Math.ceil(Number(freeBits) / 8)) : null, Number(freeBits ?? 0)),
+			...copy,
 			monotonicMs: this.wasi.monotonicMs(),
 			consoleSize: this.consoleSize, input, disks: sealed.map((s) => s.state),
 			devices: this.saveDevices(),
@@ -1105,16 +1181,25 @@ export class Kernel {
 		}
 		cancel();
 		if (w.hold && !this.result) {
-			// Stored: no timeout from here on; the hold's own decision, or the kernel's end.
-			const ended = new AbortController();
-			void this.exited.then((r) => ended.abort(new Error(`the kernel has ended (${r.reason})`)));
-			const exited = this.exited.then(() => "ended" as const);
+			// Stored: no timeout from here on; the hold's own decision, or the kernel's end. A reaction on
+			// `exited` would keep this snapshot until the exit, and so would a listener the hold leaves on a
+			// signal that lives as long as the kernel: the hold gets a signal of its own, tied to the exit
+			// only until it decides.
+			const exit = this.exitSignal;
+			const held = new AbortController();
+			const ended = (): void => held.abort(exit.reason);
+			exit.addEventListener("abort", ended, { once: true });
 			let how: string;
 			try {
-				how = String(await Promise.race([Promise.resolve().then(() => w.hold!(snap, ended.signal)), exited]));
+				how = String(await Promise.race([
+					Promise.resolve().then(() => w.hold!(snap, held.signal)),
+					new Promise<"ended">((resolve) => held.signal.addEventListener("abort", () => resolve("ended"), { once: true })),
+				]));
 			} catch (e) {
 				this.log(`[host] snapshot: the hold failed (${(e as Error)?.message ?? e}); stopping at the snapshot`);
 				how = "stop";
+			} finally {
+				exit.removeEventListener("abort", ended);
 			}
 			if (how === "continue" && !this.result) {
 				this.#leaveHold(heldAt);
@@ -1379,7 +1464,12 @@ export class Kernel {
 		}
 
 		this.retFromFork = WebAssembly.promising(ex.ret_from_fork as (...args: unknown[]) => unknown) as Kernel["retFromFork"];
-		if (restore) this.loadSnapshot(restore);
+		if (restore) {
+			this.loadSnapshot(restore);
+			// The memory holds it now: the Kernel does not keep the snapshot (nor the caller's config changed).
+			this.restored = true;
+			this.opts = { ...this.opts, restore: undefined };
+		}
 		// After a snapshot's memory: a saved kernel may have been sampling.
 		if (this.opts.profile) {
 			const p = new Profiler(this.opts.profile);

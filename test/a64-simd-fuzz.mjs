@@ -13,7 +13,10 @@
 //     -cpu cortex-a53 (ARMv8.0 with the crypto extensions; SIGILL or not),
 //     disassembling the words where they disagree with llvm-mc. kwemu
 //     ILLEGAL where qemu runs it is expected only for PMULL on 64-bit lanes
-//     while the PMULL feature is off; anything else is a failure;
+//     while the PMULL feature is off, and kwemu running what qemu refuses
+//     only for SDOT/UDOT (FEAT_DotProd, which cortex-a53 lacks; their
+//     results are compared under qemu's default cpu, which has it); anything
+//     else is a failure;
 //  2. results: every word legal on both runs under qemu and under the
 //     native harness; V0..V31 and FPSR must hash the same. Default:
 //     test/guest/a64/simdtest ("W"/"w" mode, 16 integer register states, FPCR
@@ -130,7 +133,7 @@ const diff = list.filter((w) => kw.get(w) !== (qm.get(w) !== "ILL"));
 const names = new Map();
 if (diff.length) {
   const input = diff.map((w) => w.match(/../g).reverse().map((b) => "0x" + b).join(" ")).join("\n");
-  const p = spawnSync("llvm-mc", ["--disassemble", "-triple=aarch64", "-mattr=+v8a,+aes", "-show-encoding"], { input, encoding: "utf8" });
+  const p = spawnSync("llvm-mc", ["--disassemble", "-triple=aarch64", "-mattr=+v8a,+aes,+dotprod", "-show-encoding"], { input, encoding: "utf8" });
   for (const line of (p.stdout ?? "").split("\n")) {
     const m = /^\s+(\S+)\s*(.*?)\s*\/\/ encoding: \[(.*)\]/.exec(line);
     if (!m) continue;
@@ -140,12 +143,18 @@ if (diff.length) {
 }
 let unexpected = 0;
 const expected = new Map();
+const dots = [];
 for (const w of diff) {
   const name = names.get(w) ?? "?";
   const mn = name.split(" ")[0];
   const kwOk = kw.get(w);
   if (!kwOk && (mn === "pmull" || mn === "pmull2") && /\.1q/.test(name)) {
     expected.set(mn, (expected.get(mn) ?? 0) + 1);
+    continue;
+  }
+  if (kwOk && (mn === "sdot" || mn === "udot")) {
+    expected.set(mn, (expected.get(mn) ?? 0) + 1);
+    dots.push(w);
     continue;
   }
   unexpected++;
@@ -163,9 +172,19 @@ for (const w of both) {
   bad++;
   if (bad <= 40) console.log(`RESULT   ${w} qemu ${qr.get(w)} kwemu ${km.get(w)}${fpMode ? ` (states seed ${seed + Math.floor(both.indexOf(w) / BATCH) * BATCH})` : ""}`);
 }
+// SDOT/UDOT against qemu's default cpu (it has FEAT_DotProd)
+if (dots.length) {
+  const qd = runBatches(qemu, [], "w", dots, BATCH);
+  const kd = runBatches(join(prefix, "bin", "kwemu-harness"), [], "w", dots, BATCH);
+  for (const w of dots) {
+    if (kd.get(w) === qd.get(w)) continue;
+    bad++;
+    if (bad <= 40) console.log(`RESULT   ${w} qemu ${qd.get(w)} kwemu ${kd.get(w)} (dot product)`);
+  }
+}
 
 const illBoth = list.filter((w) => !kw.get(w) && qemuIll(w)).length;
 console.log(`${words.size} words drawn, ${list.length} routed to simd_arith: ${both.length} run on both (${fpMode ? 48 : 16} states each), ${illBoth} ILLEGAL on both`);
-console.log(`expected legality differences (PMULL 1Q): ${[...expected].map(([m, n]) => `${m} ${n}`).join(", ") || "none"}`);
+console.log(`expected legality differences (PMULL 1Q; SDOT/UDOT, ${dots.length} run under qemu's default cpu): ${[...expected].map(([m, n]) => `${m} ${n}`).join(", ") || "none"}`);
 console.log(`unexpected: ${unexpected} legality, ${bad} result`);
 process.exit(unexpected || bad ? 1 : 0);

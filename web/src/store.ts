@@ -236,6 +236,8 @@ export interface TailscaleView {
 
 export interface Options {
 	mem: string;
+	/** Swap (?swap=): "auto" (not set: config.ts swapDefault() for the memory chosen), "zram", "zswap" or "off". */
+	swap: "auto" | "zram" | "zswap" | "off";
 	net: "default" | "custom" | "off";
 	wisp: string;
 	jit: "on" | "off";
