@@ -2007,6 +2007,26 @@ fail:
 	return 1;
 }
 
+/*
+ * Tell the host we listen on @port: a connection request to its own @port
+ * (CID 2), which nothing there accepts. A host that waits to connect to
+ * us tries again at once (js/core/tty.ts, Vsock onKnock()) instead of at
+ * its next retry, up to 100 ms later; another host refuses it. Not
+ * blocking: the request is sent before connect() returns.
+ */
+static void knock(unsigned int port)
+{
+	struct sockaddr_vm h = {
+		.svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_HOST, .svm_port = port,
+	};
+	int s = socket(AF_VSOCK, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+
+	if (s < 0)
+		return;
+	connect(s, (struct sockaddr *)&h, sizeof(h));
+	close(s);
+}
+
 int main(int argc, char **argv)
 {
 	struct sockaddr_vm a = {
@@ -2057,6 +2077,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "kwtty: vsock port %u: %s\n", a.svm_port, strerror(errno));
 		idle();
 	}
+	knock(a.svm_port);
 	for (;;) {
 		struct sockaddr_vm peer = { 0 };
 		socklen_t plen = sizeof(peer);

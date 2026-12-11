@@ -999,25 +999,46 @@ const aborted = () => new PtyError("ABORTED", "kwtty: aborted while opening the 
 const errCode = (e: unknown) => (e as { code?: unknown } | null)?.code;
 
 async function connectRetry(vsock: Vsock, port: number, deadline: number, timedOut: () => PtyError, signal?: AbortSignal): Promise<VsockConnection> {
-	for (;;) {
-		if (signal?.aborted) throw aborted();
-		const left = deadline - performance.now();
-		if (left <= 0) throw timedOut();
-		try {
-			return await guard(vsock.connect(port, { timeout: Math.max(1, Math.ceil(left)) }), deadline, timedOut, signal, (c) => c.reset());
-		} catch (e) {
-			if (e instanceof PtyError) throw e;
-			const code = errCode(e);
-			if (code === "ECONNREFUSED") {
-				// The guest server is not listening yet (still booting, or respawning).
-				const wait = Math.min(RETRY_MS, deadline - performance.now());
-				if (wait > 0) await guard(new Promise((r) => setTimeout(r, wait)), Infinity, timedOut, signal);
-				continue;
+	// kwtty serve knocks on the host's `port` once it listens: try again
+	// then rather than at the next retry. A knock during an attempt counts.
+	let knocked = false, wake: (() => void) | undefined;
+	const off = vsock.onKnock?.(port, () => {
+		knocked = true;
+		wake?.();
+	});
+	try {
+		for (;;) {
+			if (signal?.aborted) throw aborted();
+			const left = deadline - performance.now();
+			if (left <= 0) throw timedOut();
+			knocked = false;
+			try {
+				return await guard(vsock.connect(port, { timeout: Math.max(1, Math.ceil(left)) }), deadline, timedOut, signal, (c) => c.reset());
+			} catch (e) {
+				if (e instanceof PtyError) throw e;
+				const code = errCode(e);
+				if (code === "ECONNREFUSED") {
+					// The guest server is not listening yet (still booting, or respawning).
+					const wait = Math.min(RETRY_MS, deadline - performance.now());
+					if (wait > 0 && !knocked) {
+						await guard(new Promise<void>((r) => {
+							const t = setTimeout(r, wait);
+							wake = () => {
+								clearTimeout(t);
+								r();
+							};
+						}), Infinity, timedOut, signal);
+						wake = undefined;
+					}
+					continue;
+				}
+				if (code === "ETIMEDOUT") throw timedOut();
+				if (code === "ECONNABORTED") throw new PtyError("ECONNABORTED", "kwtty: the kernel exited", e);
+				throw e;
 			}
-			if (code === "ETIMEDOUT") throw timedOut();
-			if (code === "ECONNABORTED") throw new PtyError("ECONNABORTED", "kwtty: the kernel exited", e);
-			throw e;
 		}
+	} finally {
+		off?.();
 	}
 }
 

@@ -18,6 +18,7 @@ cgroup-cpuset-give-a-fork-child-its-parent-s-affinit.patch
 kthread-workqueue-restart-points-for-ARCH_TASKS_STAY.patch
 smp-let-an-arch-wait-for-a-csd-and-wake-its-waiter.patch
 sched-let-an-arch-poll-its-pending-interrupts-in-con.patch
+sched-fair-kw_fork_local-keep-a-fork-child-on-its-pa.patch
 net-let-NET_DEVMEM-be-turned-off.patch
 netfilter-conntrack-let-the-default-hash-size-be-con.patch
 net-dummy-let-the-number-of-default-devices-be-confi.patch
@@ -27,6 +28,7 @@ drm-let-a-kernel-leave-out-the-HDMI-infoframe-librar.patch
 drm-virtio-Recalculate-ignore_damage_clips-on-every-.patch
 drm-virtio-preserve-damage-clips-for-rendered-resour.patch
 drm-virtio-wait-up-to-30-s-for-a-capset-and-killably.patch
+lib-crc-wasm-CRC32-and-CRC32C-eight-bytes-at-a-time.patch
 wasm-add-the-Wasm-WebAssembly-architecture.patch
 wasm-kwblk-host-backed-block-devices.patch
 wasm-kwnet-an-Ethernet-device-backed-by-the-JavaScri.patch

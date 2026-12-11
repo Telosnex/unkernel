@@ -269,6 +269,86 @@ test("fetchRoutes: TCP to a routed name on another port goes to the inner backen
 	assert.match(err!.message, /serves port 80 only/);
 });
 
+test("fetchRoutes: pipelined requests are fetched up to four at once and answered in order", async () => {
+	const realFetch = globalThis.fetch;
+	let inFlight = 0, most = 0;
+	const asked: string[] = [];
+	// Later requests answer first: the order of the answers must still be the guest's.
+	globalThis.fetch = (async (url: string | URL | Request) => {
+		const u = String(url);
+		asked.push(u.replace(/^.*\//, ""));
+		most = Math.max(most, ++inFlight);
+		const n = Number(u.replace(/^.*\/r/, ""));
+		await new Promise((r) => setTimeout(r, 40 - n * 5));
+		inFlight--;
+		return new Response(`body ${n}`, { status: 200, headers: { "content-length": String(`body ${n}`.length) } });
+	}) as typeof fetch;
+	try {
+		const fr = fetchRoutes(undefined, { "mirror.test": "https://example.invalid/base" });
+		const [ip] = await fr.lookup("mirror.test");
+		let got = "";
+		const closed = new Promise<Error | null>((res) => {
+			const c = fr.connect({ host: ip!, port: 80 }, {
+				onConnect() {}, onEnd() {}, onDrain() {}, onClose: res,
+				onData: (u8) => { got += new TextDecoder().decode(u8); },
+			});
+			const reqs = [1, 2, 3, 4, 5, 6].map((n) => `GET /r${n} HTTP/1.1\r\nHost: mirror.test\r\n${n === 6 ? "Connection: close\r\n" : ""}\r\n`);
+			c.write(new TextEncoder().encode(reqs.join("")));
+		});
+		assert.equal(await closed, null);
+		assert.deepEqual([...got.matchAll(/body (\d)/g)].map((m) => Number(m[1])), [1, 2, 3, 4, 5, 6]);
+		assert.deepEqual(asked, ["r1", "r2", "r3", "r4", "r5", "r6"]);
+		assert.equal(most, 4, "four fetches at once, no more");
+	} finally {
+		globalThis.fetch = realFetch;
+	}
+});
+
+test("fetchRoutes: a function route that throws sends a 503 and serves the next request", async () => {
+	let got = "";
+	const fr = fetchRoutes(undefined, {
+		"api.test": (req) => {
+			if (new URL(req.url).pathname === "/fail") throw new Error("handler failed");
+			assert.match(got, /^HTTP\/1\.1 503 /, "the first response was sent before the second handler ran");
+			return new Response("ok");
+		},
+	});
+	const [ip] = await fr.lookup("api.test");
+	const decoder = new TextDecoder();
+	const closed = new Promise<Error | null>((res) => {
+		const conn = fr.connect({ host: ip!, port: 80 }, {
+			onConnect() {}, onEnd() {}, onDrain() {}, onClose: res,
+			onData: (u8) => { got += decoder.decode(u8); },
+		});
+		conn.write(new TextEncoder().encode(
+			"GET /fail HTTP/1.1\r\nHost: api.test\r\n\r\n" +
+			"GET /ok HTTP/1.1\r\nHost: api.test\r\nConnection: close\r\n\r\n",
+		));
+	});
+	assert.equal(await closed, null);
+	assert.deepEqual(got.match(/HTTP\/1\.1 \d+/g), ["HTTP/1.1 503", "HTTP/1.1 200"]);
+});
+
+test("fetchRoutes: closing the backend from a function route aborts its request", async () => {
+	let signal: AbortSignal | undefined;
+	const fr = fetchRoutes(undefined, {
+		"api.test": (req) => {
+			signal = req.signal;
+			fr.close();
+			return new Response("closed");
+		},
+	});
+	const [ip] = await fr.lookup("api.test");
+	const err = await new Promise<Error | null>((res) => {
+		const conn = fr.connect({ host: ip!, port: 80 }, {
+			onConnect() {}, onEnd() {}, onDrain() {}, onClose: res, onData() {},
+		});
+		conn.write(new TextEncoder().encode("GET / HTTP/1.1\r\nHost: api.test\r\n\r\n"));
+	});
+	assert.equal(err?.message, "backend closed");
+	assert.equal(signal?.aborted, true);
+});
+
 test("UDP flows that fail the same way are logged once", () => {
 	const logs: string[] = [];
 	const backend: Partial<NetBackend> = { udp(_a, ev) { ev.onClose(new Error("down")); return { send() {}, close() {} }; } };

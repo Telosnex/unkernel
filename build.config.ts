@@ -109,7 +109,7 @@ const WORKER_MARK = "/*unkernel-worker:";
 const workerMark = (name: string) => `${WORKER_MARK}${name}*/`;
 
 // rolldown comes with obuild (not a direct dependency): resolve it from there.
-type RolldownChunk = { type: string; fileName: string; code?: string; imports?: string[]; dynamicImports?: string[] };
+type RolldownChunk = { type: string; fileName: string; code?: string; imports?: string[]; dynamicImports?: string[]; moduleIds: string[] };
 type Rolldown = (opts: Record<string, unknown>) => Promise<{
 	generate(o: Record<string, unknown>): Promise<{ output: RolldownChunk[] }>;
 	close(): Promise<void>;
@@ -186,6 +186,12 @@ async function bundleWorker(pkgDir: string, w: WorkerSpec, codes: Map<string, st
 	const chunk = output[0]!;
 	if (output.length !== 1 || chunk.type !== "chunk" || chunk.code === undefined)
 		throw new Error(`${entry}: expected one chunk, got ${output.map((o) => o.fileName).join(", ")}`);
+	if (w.name === "node" || w.name === "web") {
+		const ownerModules = new Set(["create-kernel.ts", "worker-host.ts", "gl.ts", "vk.ts", "va.ts"]
+			.map((f) => path.join(pkgDir, "js", "core", f)));
+		const carried = chunk.moduleIds.filter((id) => ownerModules.has(path.normalize(id)));
+		if (carried.length) throw new Error(`${entry}: the kernel worker contains owner modules: ${carried.map((id) => path.relative(pkgDir, id)).join(", ")}`);
+	}
 	const bad = [...chunk.imports ?? [], ...chunk.dynamicImports ?? []].filter((i) => !node || (!i.startsWith("node:") && !builtinModules.includes(i)));
 	if (bad.length) throw new Error(`${entry}: the worker bundle imports ${bad.join(", ")}; it may import ${node ? "only Node built-ins" : "nothing"}`);
 	if (chunk.code.includes("import.meta")) throw new Error(`${entry}: the worker bundle uses import.meta, which means nothing when it runs from a string`);

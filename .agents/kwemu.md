@@ -165,7 +165,8 @@ not translated is never compiled.
 written back at a single exit. Loads and stores inline the data-TLB fast
 path on the same `tlb_r`/`tlb_w` arrays; a miss hands the op back before
 it executes, which covers faults, straddles and stores into code pages,
-so SMC detection is unchanged. A self-loop becomes a wasm `loop` that
+so SMC detection is unchanged (an ISA may let a load across a page end
+run on through `Cpu.jitLoadSplit`, `tlbCheckSplit`; A64: vector loads). A self-loop becomes a wasm `loop` that
 polls `*irqp` and checks `jl` at each back edge. The result is `(jl_left
 << 8) | code`: 0..63 = handed back before op k, 64..127 = done
 (terminator retired, or a stop), 128+k = side exit at op k. The code

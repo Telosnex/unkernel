@@ -81,7 +81,8 @@ parts that are easy to get wrong.
 
 ## Behaviour to keep
 
-- `createKernel()` (`js/core/instance.ts`) wraps the `Kernel` class
+- `createKernel()` (`js/core/create-kernel.ts`, booting through
+  `js/core/instance.ts`) wraps the `Kernel` class
   (`js/core/kernel.ts`: imports, JSPI, IRQs). With no `kernel` option it
   loads the bundle, with no `distro` it boots the base shell
   (busybox, the kw tools, kwtty; kernel/guest.md), and with no `net`
@@ -308,12 +309,14 @@ parts that are easy to get wrong.
   so the sessions are quiet
   there; one that is not (`MountTable.snapshotBusy()`, through
   `VsockDevice.hostBusy`) makes the snapshot point busy. Per mount: its
-  path, read-only flag, export name, the vsock connection's ports and
+  path, read-only flag, `inodes: "path"` if set, export name, the vsock
+  connection's ports and
   credit counters (`Connection.saveState()`), msize and the fids (path,
   type, for an open file how it was opened and its qid.path, a directory
   listing being read). The files are not copied: `createKernel({
   restore, mounts })` must give a file system for each saved path,
-  read-only as saved (`snapshotMountMismatch()`, checked before boot;
+  read-only and with `inodes` as saved (`snapshotMountMismatch()`,
+  checked before boot;
   `vsock.raw` refuses such a snapshot). Before the kernel
   runs, `MountTable.restore()` serves each under the saved name on the
   connection `VsockHost.adopt()` takes over, opens the open files again
@@ -533,10 +536,11 @@ parts that are easy to get wrong.
 - Works on Node and in browsers, with disks, network, display, evdev,
   sound, the camera, vsock, shm, serial ports and USB. Owner side `js/core/worker-host.ts`
   (`WorkerKernel`), worker side `js/core/worker-serve.ts` (`serveKernel()`,
-  which calls `createKernelOn()`, so defaults, progress and errors match
-  inline mode), messages `js/core/worker-protocol.ts`; all universal, no
-  DOM. Bindings (`Platform.spawnWorker`): Node `js/node/worker.ts` and
-  `worker-entry.ts`; browsers `js/web/worker.ts` (a module Web Worker) and
+  which calls `bootWorkerKernel()` in `instance.ts` and shares the local
+  boot with inline mode). The owner entry in `create-kernel.ts` starts the
+  worker and renderer hosts. Messages are in `js/core/worker-protocol.ts`.
+  These modules stay platform-neutral. Bindings (`Platform.spawnWorker`):
+  Node `js/node/worker.ts` and `worker-entry.ts`; browsers `js/web/worker.ts` (a module Web Worker) and
   `web-worker-entry.ts`, with `js/web/platform.ts` (shared by `js/web.ts`
   and `web/src/sdk.ts`). `autoMemoryMiB()` reads `navigator`, so it runs
   on the owner's thread and goes in the boot message.
@@ -572,11 +576,14 @@ parts that are easy to get wrong.
   (CPU threads, below).
 - `ConsoleOutput` (`output.ts`, the `output` stream and `onOutput()` of
   both modes) keeps up to 1 MiB for a stream nobody has read yet. It
-  drops old chunks by index: `Array.shift()` on that array (some 300k
-  chunks of a line or less) copied it every time, so once 1 MiB was out
-  every chunk cost about 100 µs. A UP kernel inline in the CLI (which
-  only uses `onOutput`) took 95 s for `seq 1 300000` instead of 6.3 s
-  (2026-11-17).
+  copies chunks under 1 KiB into 4 KiB blocks: the console writes mostly
+  a byte or two at a time, and a chunk kept on its own costs some 230
+  bytes of heap (1 MiB of one-byte chunks held 246 MiB, and the stream's
+  first read of 100,000 of them took 13 s, 2026-12-10). It drops old
+  chunks by index: `Array.shift()` on an array of some 300k chunks copied
+  it every time, so once 1 MiB was out every chunk cost about 100 µs. A
+  UP kernel inline in the CLI (which only uses `onOutput`) took 95 s for
+  `seq 1 300000` instead of 6.3 s (2026-11-17).
 - Measuring console speed: keep a consumer's per-chunk cost constant.
   Appending each chunk to one string and slicing its end flattens the
   whole string every chunk, which made `seq 1 200000` on CPU 1 (one
@@ -676,7 +683,7 @@ parts that are easy to get wrong.
   one; a second restore of such a snapshot is refused (`snapshot: its
   memory is empty`). The worker drops its reference once the kernel's
   memory holds the snapshot, so a restored tab keeps one copy, not two
-  (once the worker's engine collects). Neither `createKernelOn()` (its
+  (once the worker's engine collects). Neither `bootLocalKernel()` (its
   closures keep its scope) nor `Kernel` (KernelConfig.restore) keeps the
   snapshot after the boot, in either mode: a caller that drops its own
   leaves it to the collector (`test/api.test.ts`).
@@ -770,7 +777,7 @@ parts that are easy to get wrong.
     serves in about 1 ms.
 - vsock in a worker: the protocol (VsockHost) runs on the owner, so
   `WorkerKernel.vsock` is the same object as inline; the worker's kernel
-  only passes packets (`createKernelOn` with `vsock: { raw }`), in order.
+  only passes packets (`bootWorkerKernel` with `vsock: { raw }`), in order.
   Credit bounds what is in flight. The owner's packets reach the kernel
   through the shared transport's ring (at its next clock read; as
   messages they waited for its yield, up to 20 ms under load: 2026-11-22,
@@ -1553,6 +1560,15 @@ parts that are easy to get wrong.
   else a 63-bit hash of the path with the top bit set, which a rename
   changes. The export root always gets the hash: Linux keeps a mount's root
   inode, so a guest restored onto another host directory keeps its root.
+  A mount with `inodes: "path"` (`MountOptions.inodes`, `Export.byPath`)
+  gives every file the hash, so a restore onto a copy of the tree keeps
+  the guest's directories and open files (the reopen check then compares
+  hashes of the same path: only the type and write access count); the
+  directories' ids (`Fid.ids`, `dirId()`) stay the backend's. A rename
+  then changes a file's qid.path while the guest holds it: the guest's
+  revalidation (`v9fs_refresh_inode_dotl()` with metatimeout) leaves the
+  inode invalid, so a current directory renamed or below a renamed one
+  answers ESTALE for `.` after 1 s (2026-12-08).
   Readdir entries carry the same numbers (nodeFs lstats each entry, so
   `ls -i` matches `stat`). qid.version is the backend's
   `FsAttr.version`, else from mtime and size; a revalidation that sees it (or
@@ -1859,7 +1875,7 @@ parts that are easy to get wrong.
   -EPROTO (logged, 20 per device), a device gone -ESHUTDOWN for
   everything in flight, a missing isochronous method -ENOSYS.
 - Worker mode: UsbDevice and UsbHost are in the kernel's worker
-  (`createKernelOn` with `usb.bridge`, `UsbWorkerSide`); the owner's API is
+  (`bootWorkerKernel` with `usb.bridge`, `UsbWorkerSide`); the owner's API is
   `UsbRemote` (`WorkerKernel.usb`), "usb" messages both ways. attach() asks
   the backend's `workerKey()` (WebUsbBackend: its ids, when no other
   granted device has the same); with one, the worker opens the device
@@ -2119,7 +2135,8 @@ parts that are easy to get wrong.
   so a changed image fails reads instead of mixing two images.
   `ignoreValidator` (also in the `http` spec and `openDistroDisk()`; #239)
   drops the validator from every check, strict or not, and from the
-  identity, and leaves the HTTP cache in its default mode: for hosts
+  identity, and leaves the HTTP cache in its default mode (`no-store` for
+  a request without the turn, `cacheTurns` below): for hosts
   whose edge nodes disagree on a file's ETag (GitHub Pages: its unpack
   time, a second apart between nodes). Only the size then tells a
   changed image, so it is safe with a URL that names one build (a
@@ -2157,9 +2174,12 @@ parts that are easy to get wrong.
   request, 1 MiB first and doubling while the reader keeps up (the next
   window is asked for once the reader is halfway into the last one), up
   to `readAhead`. One stream is tracked; a window stops before a chunk
-  that is here or on its way. Every range request (lazy, read-ahead) is
-  streamed, so a read waits only for its own chunks; a failed read-ahead
-  leaves its chunks to lazy ranges, which fail the read if they fail.
+  that is here or on its way, and with `cacheTurns` at the end of its
+  aligned 4 MiB block (below); the next window is asked for halfway into
+  what the last one got, not what it was asked for. Every range request
+  (lazy, read-ahead) is streamed, so a read waits only for its own
+  chunks; a failed read-ahead leaves its chunks to lazy ranges, which
+  fail the read if they fail.
   Why: the guest's reads stop at 512 KiB (kwblk `max_hw_sectors`), so a
   sequentially read file (apt's 16 MiB `srcpkgcache.bin`) was one round
   trip per 256–512 KiB. Measured 2026-11-21, Node, Debian image without
@@ -2182,6 +2202,26 @@ parts that are easy to get wrong.
   that made Debian's warm set with apt's `srcpkgcache.bin` (4 to 27 MiB)
   23 MiB of a first visit's 31.5 MiB, for files most visitors never
   read; `srcpkgcache.bin` is now out of the warm set (Debian's build.sh).
+- `HttpBase` `cacheTurns` (default false; on in js/web's `http` disks,
+  `openHttpDisk()` and `openDistroDisk()`, `cacheTurns: false` there turns
+  it off): each aligned block of `maxRequest` (4 MiB) has a URL of its
+  own, `<image>?kwb=<n>` (an http(s) or relative URL without a query of
+  its own; a fragment stays last; else the image's URL, one entry), and a
+  lazy run, a read-ahead window and a background piece each stay in one
+  block; the opening request and the prefetch keep the image's URL. One
+  request at a time uses a URL's HTTP cache entry
+  (`#tryTurn`); a lazy or read-ahead range asked meanwhile skips the cache
+  (`no-store`, still checked), the prefetch and a background piece wait
+  for the turn before they mark their chunks pending (a read meanwhile
+  fetches its own chunks, and the piece then asks only from the first
+  chunk still missing to the last), and the first read-ahead window right
+  after a lazy run, in its block, comes in that run's request (read-ahead
+  chunks still settle without data on failure). Why: Chrome 158 lets one
+  request at a time use a URL's cache entry (the others wait for its
+  response headers), and dropped the entry when a range joined it while
+  another was written; with one entry per block, ranges in different
+  blocks go through the cache at once, and a return visit finds them;
+  2026-12-08. Off on Node, which has no HTTP cache.
 - The distro image (`js/core/distro.ts`; `createKernel({ distro })`, the
   CLI's `--distro`): an erofs or ext4 file system labelled kwroot that the
   base initramfs of the bundle (`unkernel.wasm`) mounts under the root

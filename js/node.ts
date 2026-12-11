@@ -17,7 +17,8 @@
 // Nothing else imports this module (the CLI uses node/platform.ts), so the
 // URLs below stay relative to dist/node.mjs.
 
-import { createKernelOn, type CreateKernelOptions, type KernelHandle, type KernelInstance, type WorkerOption } from "./core/instance.ts";
+import { createKernelOn } from "./core/create-kernel.ts";
+import type { CreateKernelOptions, KernelHandle, KernelInstance, WorkerOption } from "./core/instance.ts";
 import { loadBytes as coreLoadBytes, loadKernelModule as coreLoadKernelModule, type BytesSource, type KernelSource, type LoadOptions } from "./core/load.ts";
 import type { WorkerKernel } from "./core/worker-host.ts";
 import { distroFetcher, type FetchDistroOptions } from "./node/distro-fetch.ts";

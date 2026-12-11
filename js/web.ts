@@ -17,7 +17,8 @@
 // Needs JSPI (WebAssembly.Suspending/promising); checkSupport() tells.
 // `gl: true` gives the guest GL through WebGL2 (virgl.mjs, loaded only then).
 
-import { createKernelOn, type CreateKernelOptions, type KernelHandle, type KernelInstance, type WorkerOption } from "./core/instance.ts";
+import { createKernelOn } from "./core/create-kernel.ts";
+import type { CreateKernelOptions, KernelHandle, KernelInstance, WorkerOption } from "./core/instance.ts";
 import type { WorkerKernel } from "./core/worker-host.ts";
 import { webPlatform } from "./web/platform.ts";
 

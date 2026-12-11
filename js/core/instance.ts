@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// createKernel(): load, compile and boot a kernel, and attach to its console.
-//
-// The entries (node.ts, web.ts) bind it to their platform: where the bundled
-// kernel is, how to read local files and how to start a worker. With
-// `worker: true` the kernel runs in a worker (worker-host.ts) instead.
+// Boot the kernel on this thread and attach to its console, both for an
+// inline VM and inside a kernel worker. The SDK entry is create-kernel.ts.
 
 import { MAX_DEVS, type BlockDevice, type BlockStats } from "./block.ts";
 import type { CpuBlocker, CpuEndpoint, CpuInit, CpuLimit } from "./cpu.ts";
@@ -13,7 +10,7 @@ import type { Evdev, InputHost, InputState, InputStats } from "./input.ts";
 import type { JitStats, KwemuStats } from "./jit.ts";
 import type { ProfileOptions, ProfileReport, SamplerHandle, SamplerInit } from "./profile.ts";
 import type { SoundHost, SoundInOption, SoundInStats, SoundOption, SoundState, SoundStats } from "./sound.ts";
-import { CameraFrameStore, prepareCamera, type CameraFormat, type CameraOption, type CameraStats } from "./camera.ts";
+import { prepareCamera, type CameraFrameStore, type CameraFormat, type CameraOption, type CameraStats } from "./camera.ts";
 import { VsockHost, type Vsock, type VsockStats } from "./vsock.ts";
 import { inlineShm, type Shm, type ShmClient, type ShmStats } from "./shm.ts";
 import { SerialHost, serialPorts, type Serial, type SerialOption, type SerialStats } from "./serial.ts";
@@ -24,10 +21,9 @@ import { attachOn, connectOn, execOn, spawnOn, ttySessions, watchDefaultUser, ty
 import { fetchOver } from "./http.ts";
 import { CommandTable, parseCommands, type CommandsOption, type HostCommand } from "./commands.ts";
 import { MountTable, parseMounts, snapshotMountMismatch, type FsSource, type Mount, type MountOptions, type MountsOption } from "./mounts.ts";
-import { prepareGl, startGl, type GlHost, type GlModuleSource, type GlOption } from "./gl.ts";
-import { prepareVk, startVk, type VkHost, type VkOption, type VkPlatform } from "./vk.ts";
-import { prepareVa, startVa, type VaHost, type VaOption } from "./va.ts";
-import { inlineGpuLink, VirglGpuBackend } from "./gl-gpu.ts";
+import type { GlHost, GlModuleSource, GlOption } from "./gl.ts";
+import type { VkHost, VkOption, VkPlatform } from "./vk.ts";
+import type { VaHost, VaOption } from "./va.ts";
 import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
 import { BootError, kernelFetchOf, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type FetchInit, type KernelSource } from "./load.ts";
 import { NetStack, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
@@ -36,7 +32,6 @@ import { buildNet, isNetSpec, startTailscale, type DeviceRegistry, type DiskSpec
 import { openDisks, type DistroInfo, type DistroSource } from "./distro.ts";
 import { ConsoleOutput } from "./output.ts";
 import { snapshotCpuMismatch, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
-import { checkWorkerOptions, createKernelInWorker, type WorkerKernel } from "./worker-host.ts";
 import type { WorkerEndpoint } from "./worker-protocol.ts";
 import type { KernelTransport } from "./worker-shared.ts";
 
@@ -326,7 +321,7 @@ export interface CreateKernelOptions {
 	 * Host file systems to mount in the guest (mounts.ts): guest paths to a
 	 * file system (an Fs such as MemoryFs or nodeFs(), or a plain object
 	 * tree of files: strings, bytes, functions, subdirectory objects), or to
-	 * { fs, readOnly, timeout, requestTimeout }. Each is served over 9p on
+	 * { fs, readOnly, timeout, requestTimeout, inodes }. Each is served over 9p on
 	 * vsock and mounted by the guest's kw9p, through kwtty, once it answers.
 	 * spawn() and exec() wait for them; if one failed, the calls that waited
 	 * reject with its MountError (it is logged too). Needs vsock (the default).
@@ -1226,14 +1221,17 @@ export class KernelInstance implements KernelHandle {
 	}
 }
 
-/**
- * createKernel() for a platform (the entries export it bound): a
- * KernelInstance, or with `worker: true` a WorkerKernel.
- */
-export function createKernelOn(platform: Platform, opts: CreateKernelOptions & { worker: true }): Promise<WorkerKernel>;
-export function createKernelOn(platform: Platform, opts?: CreateKernelOptions & { worker?: false }): Promise<KernelInstance>;
-export function createKernelOn(platform: Platform, opts?: CreateKernelOptions & WorkerOption): Promise<KernelHandle>;
-export async function createKernelOn(platform: Platform, opts: CreateKernelOptions & WorkerOption = {}): Promise<KernelHandle> {
+interface BootContext {
+	vopt: boolean | VsockOption;
+	raw: VsockOption["raw"];
+	mounts: ReturnType<typeof parseMounts>;
+	commands: ReturnType<typeof parseCommands>;
+	progress: (stage: BootProgress) => void;
+	log: (msg: string) => void;
+}
+
+/** Normalize boot options and check the snapshot before preparing any devices. */
+export function prepareKernelBoot<T extends CreateKernelOptions>(opts: T): BootContext & { options: T } {
 	if (typeof WebAssembly !== "object" || typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function")
 		throw new BootError("support", "This engine has no JSPI (WebAssembly.Suspending / WebAssembly.promising), which the kernel needs");
 	swapArgs(opts); // zram and zswap together reject before anything is built
@@ -1247,7 +1245,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		const why = snapshotCpuMismatch(restoring, Math.max(1, Math.floor(opts.cpus ?? 1)));
 		if (why) throw new BootError("boot", `snapshot: ${why}`);
 	}
-	const { signal, onProgress } = opts;
+	const { onProgress } = opts;
 	const progress = (p: BootProgress) => { try { onProgress?.(p); } catch {} };
 	const vopt = opts.vsock ?? true;
 	const raw = typeof vopt === "object" ? vopt.raw : undefined;
@@ -1259,32 +1257,31 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		throw new BootError("boot", `snapshot: it has host file systems (${savedMounts.mounts.map((m) => m.path).join(", ")}), which do not resume with vsock.raw`);
 	const mountsWhy = opts.restore && !raw && snapshotMountMismatch(savedMounts, mounts);
 	if (mountsWhy) throw new BootError("boot", `snapshot: ${mountsWhy}`);
-	// gl (and gpu): before the boot, as the device offers virgl when the driver probes; the renderer
-	// itself loads on the guest's first GL use unless gl.eager (gl.ts).
-	const glPrep = prepareGl(opts.gl, !!opts.gpu, !!vopt && !raw, platform.glModule?.(), opts.log ?? ((m: string) => console.error(m)), !!opts.restore);
-	// vk: nothing loads before the guest's first Vulkan instance (vk.ts).
-	const vkPrep = prepareVk(opts.vk, !!vopt && !raw, platform.vk?.(), opts.log ?? ((m: string) => console.error(m)));
-	// va: nothing is asked of WebCodecs before the guest's first VA-API connection (va.ts).
-	const vaPrep = prepareVa(opts.va, !!vopt && !raw, opts.log ?? ((m: string) => console.error(m)));
-	// a camera source that probes an encoder (js/web/camera.ts) says what it makes before the kernel asks (camera.ts)
-	await prepareCamera(opts.camera, opts.log ?? ((m: string) => console.error(m)));
-	// the camera's frames, kept for the VA encoder on the thread of the VA host and the camera's source (camera.ts CameraFrameStore)
-	const cameraStore = vaPrep && vaPrep.opts.camera !== false && typeof opts.camera === "object" && opts.camera.read ? new CameraFrameStore() : undefined;
-	if (opts.worker) {
-		checkWorkerOptions(platform, opts);
-		const vm = await createKernelInWorker(platform, opts, progress, glPrep?.gpu, mounts, cameraStore);
-		if (opts.distro !== undefined && vm.vsock) watchDefaultUser(vm.vsock, opts.log ?? ((m: string) => console.error(m)));
-		if (vm.serial) attachSerialBackends(vm.serial, typeof opts.serial === "object" ? opts.serial.attach : undefined, opts.log ?? ((m: string) => console.error(m)));
-		if (vm.bluetooth && typeof opts.bluetooth === "object" && opts.bluetooth.attach) attachBluetoothController(vm.bluetooth, opts.bluetooth.attach, opts.log ?? ((m: string) => console.error(m)));
-		if (vm.usb) attachUsbBackends(vm.usb, typeof opts.usb === "object" ? opts.usb.attach : undefined, opts.log ?? ((m: string) => console.error(m)));
-		vm.startMounts(mounts);
-		vm.startCommands(commands);
-		vm.attachGl(startGl(glPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m))));
-		vm.attachVk(startVk(vkPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m))));
-		vm.attachVa(startVa(vaPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m)), glPrep?.gpu, cameraStore));
-		opts = { ...opts, restore: undefined }; // see the end
-		return vm;
-	}
+	return { options: opts, vopt, raw, mounts, commands, progress, log: opts.log ?? ((m) => console.error(m)) };
+}
+
+/** Inside the kernel worker, renderers and the vsock services are on its owner. */
+export async function bootWorkerKernel(
+	platform: Omit<Platform, "spawnWorker" | "glModule" | "vk">,
+	options: Omit<CreateKernelOptions, "gl" | "vk" | "va" | "mounts" | "commands">,
+): Promise<KernelInstance> {
+	const { options: opts, ...context } = prepareKernelBoot(options);
+	await prepareCamera(opts.camera, context.log);
+	return bootLocalKernel(platform, opts, context);
+}
+
+interface InlineGraphics {
+	cameraStore?: CameraFrameStore;
+	createGpuBackend?: () => GpuBackend;
+	attach(instance: KernelInstance): void;
+}
+
+/** Boot on this thread. Only the inline SDK entry supplies renderer hosts. */
+export async function bootLocalKernel(
+	platform: Platform, opts: CreateKernelOptions,
+	{ vopt, raw, mounts, commands, progress, log }: BootContext, graphics?: InlineGraphics,
+): Promise<KernelInstance> {
+	const { signal } = opts;
 	const loadOpts = { signal, readFile: platform.readFile, onProgress: progress };
 
 	const t0 = performance.now();
@@ -1300,7 +1297,6 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 
 	const bundled = bundledBoot(module);
 	const initrd = initrdBytes === undefined ? bundled.initrd ?? null : initrdBytes;
-	const log = opts.log ?? ((m: string) => console.error(m));
 	const devCtx = { module, log, onDiskError: (i: number, e: unknown) => { try { opts.onDiskError?.(i, e); } catch {} } };
 	if (opts.distro !== undefined && !initrd && opts.cmdline === undefined && !opts.restore)
 		throw new BootError("boot", "distro: the kernel has no initramfs to mount it (use the bundled kernel, unkernel.wasm, or pass initrd or cmdline)");
@@ -1380,9 +1376,9 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 			sound: opts.sound,
 			soundIn: opts.soundIn,
 			camera: opts.camera,
-			cameraStore,
+			cameraStore: graphics?.cameraStore,
 			gpu: !!opts.gpu,
-			gpuBackend: opts.gpuBackend ?? (glPrep?.gpu && new VirglGpuBackend(inlineGpuLink(glPrep.gpu), log)),
+			gpuBackend: opts.gpuBackend ?? graphics?.createGpuBackend?.(),
 			vsock: !!vopt,
 			onVsockPacket: raw ? raw.onPacket : vsock && ((pkt) => vsock.receive(pkt)),
 			onVsockInit: raw ? raw.onInit : vsock && ((cid, rxMax) => vsock.deviceReady(cid, rxMax)),
@@ -1470,9 +1466,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	const tsSpec = isNetSpec(opts.net) ? opts.net.tailscale : undefined;
 	if (tailscale && vsock && tsSpec?.guestAddress !== false)
 		tailscale.attachGuest((script, sig) => instance.exec("sh", ["-c", script], { signal: sig, user: "root" }) as Promise<{ exitCode: number | null; stdout: string; stderr: string }>);
-	instance.attachGl(startGl(glPrep, vsock, log));
-	instance.attachVk(startVk(vkPrep, vsock, log));
-	instance.attachVa(startVa(vaPrep, vsock, log, glPrep?.gpu, cameraStore));
+	graphics?.attach(instance);
 	// The closures made here (progress, write, ...) live as long as the kernel and keep this scope, `opts`
 	// with it: the snapshot goes, so that a caller who drops it once this resolved does not hold it here.
 	opts = { ...opts, restore: undefined };

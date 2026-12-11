@@ -191,7 +191,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/irq.h              |   62 ++
  arch/wasm/include/asm/irq_work.h         |   15 +
  arch/wasm/include/asm/irqflags.h         |   98 ++
- arch/wasm/include/asm/kw_emu.h           |  249 +++++
+ arch/wasm/include/asm/kw_emu.h           |  252 +++++
  arch/wasm/include/asm/kwcpu.h            |   23 +
  arch/wasm/include/asm/kwprof.h           |  106 ++
  arch/wasm/include/asm/linkage.h          |   15 +
@@ -273,9 +273,9 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/mm/tlb.c                       |  397 +++++++
  drivers/tty/hvc/Kconfig                  |   18 +
  drivers/tty/hvc/Makefile                 |    1 +
- drivers/tty/hvc/hvc_wasm.c               |  174 +++
+ drivers/tty/hvc/hvc_wasm.c               |  183 ++++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10824 insertions(+)
+ 106 files changed, 10836 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -1482,7 +1482,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/kw_emu.h
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,252 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Contract between the wasm Linux kernel (arch side) and the guest CPU
@@ -1566,7 +1566,7 @@ new file mode 100644
 +extern "C" {
 +#endif
 +
-+#define KW_ABI_VERSION 6
++#define KW_ABI_VERSION 7
 +
 +/*
 + * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
@@ -1658,7 +1658,10 @@ new file mode 100644
 + * taken branch out of a block (a branch the decoder followed
 + * inside a page is not a check point). Every event leaves regs (incl. pc)
 + * exactly at an instruction boundary. Data accesses may be unaligned
-+ * (SCTLR_EL1.A = 0); SP alignment is not checked.
++ * (SCTLR_EL1.A = 0); SP alignment is not checked. Entry is an exception
++ * return: like BR, BLR and RET it reads the top byte of regs->pc as zero
++ * when bit 55 is clear (TCR_EL1.TBI0 = 1, TBI1 = 0), so regs->pc is never
++ * tagged while guest code runs. Data addresses keep their top byte.
 + */
 +uint32_t kw_run(struct kw_cpu *cpu, struct kw_regs *regs);
 +
@@ -11561,7 +11564,7 @@ diff --git a/drivers/tty/hvc/hvc_wasm.c b/drivers/tty/hvc/hvc_wasm.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/tty/hvc/hvc_wasm.c
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,183 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <linux/interrupt.h>
@@ -11572,6 +11575,8 @@ new file mode 100644
 +#include "hvc_console.h"
 +
 +static struct hvc_struct *hvc_wasm_hp;
++/* WASM_IRQ_CONSOLE is ours: input needs no polling (notifier_add). */
++static bool hvc_wasm_irq;
 +/* Last host window size (rows << 16 | cols) given to the tty; hp->lock. */
 +static u32 hvc_wasm_size;
 +
@@ -11668,8 +11673,12 @@ new file mode 100644
 +
 +/*
 + * First open of the tty (from hvc_open(), may sleep). A new tty starts at
-+ * 0x0, so set the host size before the opener can ask for it. Returning 0
-+ * leaves hp->irq_requested clear: khvcd keeps polling.
++ * 0x0, so set the host size before the opener can ask for it. With the
++ * console interrupt (the host raises it for every input and resize, and
++ * hvc_open() kicks khvcd once after this for input that came before),
++ * hp->irq_requested stops khvcd's input polling: an idle console then
++ * wakes no CPU (khvcd polled every 10 to 30 ms after output, longer when
++ * quiet). Without it khvcd keeps polling.
 + */
 +static int hvc_wasm_notifier_add(struct hvc_struct *hp, int data)
 +{
@@ -11682,6 +11691,7 @@ new file mode 100644
 +	hvc_wasm_size = size;
 +	if (size)
 +		hp->ws = ws;
++	hp->irq_requested = hvc_wasm_irq;
 +	spin_unlock_irqrestore(&hp->lock, flags);
 +
 +	tty = tty_port_tty_get(&hp->port);
@@ -11724,6 +11734,8 @@ new file mode 100644
 +	if (request_irq(WASM_IRQ_CONSOLE, hvc_wasm_input_irq, 0, "hvc_wasm",
 +			NULL))
 +		pr_warn("hvc_wasm: no input interrupt, polling\n");
++	else
++		hvc_wasm_irq = true;
 +#endif
 +	return 0;
 +}

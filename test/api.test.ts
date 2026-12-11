@@ -577,7 +577,7 @@ console.log(stdout.trim());
 
 	test("more disks than the kernel takes closes the disks built from specs, a store-backed one through its store", async () => {
 		const [{ createKernelOn }, { nodePlatform }, { nodeDevices }, { extendDevices }] = await Promise.all([
-			import("../js/core/instance.ts"), import("../js/node/platform.ts"), import("../js/node/devices.ts"), import("../js/core/devices.ts")]);
+			import("../js/core/create-kernel.ts"), import("../js/node/platform.ts"), import("../js/node/devices.ts"), import("../js/core/devices.ts")]);
 		const closed: string[] = [];
 		const disk = (name: string, own: "close" | "store") => ({ size: 1 << 16, readOnly: true, read: () => {},
 			...(own === "close" ? { close: () => { closed.push(name); } } : { store: { close: async () => { closed.push(name); } } }) }) as unknown as import("../js/node.ts").BlockDevice;
@@ -3709,7 +3709,7 @@ console.log(stdout.trim());
 	 */
 	const inProcessWorker = async () => {
 		const [{ serveKernel }, { createKernelOn }, { nodePlatform, nodeReadFile }, { nodeDevices }, { extendDevices }, { MessageChannel }] = await Promise.all([
-			import("../js/core/worker-serve.ts"), import("../js/core/instance.ts"), import("../js/node/platform.ts"),
+			import("../js/core/worker-serve.ts"), import("../js/core/create-kernel.ts"), import("../js/node/platform.ts"),
 			import("../js/node/devices.ts"), import("../js/core/devices.ts"), import("node:worker_threads")]);
 		const devices = extendDevices(nodeDevices, { disks: { sealhook: (spec: { path: string; delayMs: number; fail?: boolean }) => {
 			const d = new FileDisk(spec.path);

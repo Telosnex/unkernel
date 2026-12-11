@@ -331,10 +331,11 @@ Open:
        the blocking waits of kernel/smp.md, Waiting for another CPU, with
        them pipe ping-pong 1.5-3x slower). Rebased onto the load
        study's patch 1 as `load/load-3-idle-poll.patch`.
-     - Rejected: `sched_fork_local=1` (a fork child starts on its
+     - Rejected: `sched_fork_local=1` (every fork child starts on its
        parent's CPU) made two parallel fork+exec loops on two CPUs take
-       0.65 s against 0.39; `smp_rmb()`/`smp_wmb()` as compiler barriers
-       hold only on x86-64 hosts.
+       0.65 s against 0.39 (the conditional `kw_fork_local=1` of
+       kernel/smp.md, Placement, replaced it); `smp_rmb()`/`smp_wmb()`
+       as compiler barriers hold only on x86-64 hosts.
 9. **Listening-port detection** for the preview chip and CLI
    auto-forward: a `kwtty ports` subcommand in C that re-reads
    `/proc/net/tcp` every 3 s (a stdin byte rescans at once) and prints

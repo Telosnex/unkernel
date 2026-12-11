@@ -376,6 +376,14 @@ export interface Vsock {
 	 * ECONNABORTED (the kernel exited).
 	 */
 	connect(port: number, opts?: { timeout?: number }): Promise<VsockConnection>;
+	/**
+	 * Call `onKnock` each time a guest program asks to connect to host port
+	 * `port` while no host listener has it (the request is refused all the
+	 * same). A guest server knocks on the port it has just started to listen
+	 * on (kwtty serve), so a host waiting to connect can try again at once.
+	 * Returns the unsubscribe function.
+	 */
+	onKnock?(port: number, onKnock: () => void): () => void;
 	readonly stats: VsockStats;
 }
 
@@ -876,6 +884,7 @@ export class VsockHost implements Vsock {
 	#send: (pkt: Uint8Array) => void;
 	#conns = new Map<string, Connection>();
 	#listeners = new Map<number, Listener>();
+	#knocks = new Map<number, Set<() => void>>();
 	#nextPort = FIRST_HOST_PORT;
 	#down: string | undefined;
 
@@ -920,6 +929,18 @@ export class VsockHost implements Vsock {
 		const l = new Listener(this, port, onConnection);
 		this.#listeners.set(port, l);
 		return l;
+	}
+
+	onKnock(port: number, onKnock: () => void): () => void {
+		this.#check(port);
+		let set = this.#knocks.get(port);
+		if (!set) this.#knocks.set(port, set = new Set());
+		const cb = () => onKnock();
+		set.add(cb);
+		return () => {
+			set.delete(cb);
+			if (!set.size && this.#knocks.get(port) === set) this.#knocks.delete(port);
+		};
 	}
 
 	connect(port: number, opts: { timeout?: number } = {}): Promise<VsockConnection> {
@@ -1004,6 +1025,11 @@ export class VsockHost implements Vsock {
 		if (!l || l.full) {
 			this.stats.refused++;
 			this.#refuse(h);
+			if (!l) {
+				for (const cb of [...this.#knocks.get(h.dstPort) ?? []]) {
+					try { cb(); } catch (e) { this.log(`[vsock] knock handler on port ${h.dstPort} threw: ${errorText(e)}`); }
+				}
+			}
 			return;
 		}
 		const c = new Connection(this, h.dstPort, h.srcPort, "established");
