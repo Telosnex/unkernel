@@ -2388,7 +2388,10 @@ parts that are easy to get wrong.
   CLOSE ends both directions, so
   `end()` sends nothing: closing on the guest's FIN would lose the replies
   of clients that read after `shutdown(SHUT_WR)`), and flow control in one
-  direction only.
+  direction only. A server can offer the other direction as an extension
+  (net-wisp.ts: a flags byte after the opening credit, then PAUSE 0xf0 and
+  RESUME 0xf1 per stream); with any other server a guest that reads slowly
+  leaves the rest of its download buffered in NetStack.
 - `fetchRoutes(inner, routes)` (`net-fetch.ts`) wraps a backend: the host
   names in `routes` resolve to reserved addresses in 198.51.100.0/24, and
   port 80 on them is a minimal HTTP/1.1 server (GET and HEAD, keep-alive,

@@ -12,6 +12,11 @@
 // The server opens with CONTINUE on stream 0 (the per-stream packet credit
 // of TCP streams; UDP streams have none).
 //
+// Beyond v1, a server that can stop reading a stream's remote says so with
+// bit 0 of a flags byte after that opening credit, and then takes:
+//   0xf0 PAUSE    send no more DATA on the stream for now         client -> server
+//   0xf1 RESUME   send DATA again                                 client -> server
+//
 // What the guest can see, compared with real sockets:
 //   * Wisp has no DNS. lookup() hands out stable fake addresses from
 //     198.18.0.0/15 and connect() maps them back to the name, so the server
@@ -23,8 +28,9 @@
 //     at once and a refused or unreachable host shows up as a reset.
 //   * There is no half-close: the guest's FIN is not forwarded (the stream
 //     stays open until the server closes it).
-//   * Only the client -> server direction is flow-controlled; pause() is
-//     a no-op and NetStack buffers what the server sends.
+//   * v1 flow-controls only the client -> server direction: without the
+//     PAUSE extension above, pause() does nothing and NetStack buffers what
+//     the server sends. With it, DATA already on its way still arrives.
 //   * A UDP flow is a stream to one host and port. A server without UDP
 //     closes it (reason 0x41 or 0x48), and the guest's datagrams are lost.
 
@@ -62,6 +68,8 @@ const HANDSHAKE_TIMEOUT_MS = 10000;
 const MAX_PACKET = 64 * 1024;          // coalesce guest segments up to this size
 const UDP_WS_HIGH = 1 << 20;           // WebSocket bytes buffered past which UDP datagrams are dropped
 const TYPE_TCP = 0x01, TYPE_UDP = 0x02;
+const PAUSE = 0xf0, RESUME = 0xf1;
+const FLAG_PAUSE = 0x01;               // opening CONTINUE, byte after the credit: the server takes PAUSE and RESUME
 const FAKE_BASE = (198 << 24 | 18 << 16) >>> 0, FAKE_SIZE = 1 << 17;
 const enc = new TextEncoder();
 
@@ -92,6 +100,8 @@ interface Stream {
 	done: boolean;
 	scheduled: boolean;
 	open: boolean;
+	/** pause() was called last, not resume(). */
+	paused: boolean;
 	closed(err: Error | null): void;
 	pump(): void;
 }
@@ -110,6 +120,7 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
 	const wsInit = opts.headers && !isBrowser() ? ({ headers: opts.headers } as unknown as string[]) : undefined;
 	let ws: WebSocket | null = null, ready: Promise<WebSocket> | null = null, failedAt = -Infinity, warned = false;
 	let initialCredit = 0;
+	let canPause = false;   // the connected server takes PAUSE and RESUME
 	let nextId = 1;
 	const streams = new Map<number, Stream>();
 	const nameToIp = new Map<string, number>(), ipToName = new Map<number, string>();
@@ -160,6 +171,7 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
 					settled = true;
 					clearTimeout(timer);
 					initialCredit = new DataView(m.buffer).getUint32(5, true);
+					canPause = m.length > 9 && (m[9]! & FLAG_PAUSE) !== 0;
 					ws = s; warned = false;
 					for (const o of sockets) if (o !== s) o.close();
 					log(`[net] wisp connected: ${u} (handshake ${Math.round(performance.now() - t0)} ms, buffer ${initialCredit} packets)`);
@@ -203,7 +215,7 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
 		const name = isIPv4(host) ? ipToName.get(ip4(host)) ?? host : host;
 		if (name !== host) touch(name, ip4(host));
 		const st: Stream = {
-			ev, udp, credit: 0, out: [], outBytes: 0, done: false, scheduled: false, open: false,
+			ev, udp, credit: 0, out: [], outBytes: 0, done: false, scheduled: false, open: false, paused: false,
 			closed(err) {
 				if (st.done) return;
 				st.done = true;
@@ -243,10 +255,18 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
 			s.send(packet(0x01, id, req));
 			st.credit = initialCredit;
 			st.open = true;
+			if (st.paused && canPause) s.send(packet(PAUSE, id));
 			ev.onConnect();
 			st.pump();
 		}, (e) => queueMicrotask(() => st.closed(e)));
 		return { id, st };
+	}
+
+	/** Ask the server to stop or restart sending a stream's DATA, if it can (before CONNECT, open() asks). */
+	function setPaused(id: number, st: Stream, paused: boolean): void {
+		if (st.done || st.paused === paused) return;
+		st.paused = paused;
+		if (st.open && canPause) ws?.send(packet(paused ? PAUSE : RESUME, id));
 	}
 
 	/** Drop a stream from this side (CLOSE, reason 0x02); no events follow. */
@@ -269,8 +289,8 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
 				},
 				end() {},
 				destroy() { drop(id, st); },
-				pause() {},
-				resume() {},
+				pause() { setPaused(id, st, true); },
+				resume() { setPaused(id, st, false); },
 				get buffered() { return st.outBytes; },
 			};
 		},

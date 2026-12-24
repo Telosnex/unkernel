@@ -479,6 +479,136 @@ test("Wisp backend: fake DNS, flow-controlled writes, clean and refused closes",
 	});
 });
 
+/**
+ * A Wisp server that sends `total` bytes (byte i is i % 251) on each stream,
+ * 64 KiB a millisecond, and closes it. With `flags`, that byte follows the
+ * opening credit; PAUSE and RESUME are honored and logged as "0xf0 HOST".
+ */
+async function withDownloads(total: number, flags: number | undefined,
+	fn: (b: ReturnType<typeof wispBackend>, seen: { control: string[]; sent: Map<string, number> }) => Promise<void>): Promise<void> {
+	const seen = { control: [] as string[], sent: new Map<string, number>() };
+	const http = createHttpServer();
+	const timers = new Set<ReturnType<typeof setInterval>>();
+	http.on("upgrade", (req, socket, head) => {
+		const streams = new Map<number, { host: string; paused: boolean; timer: ReturnType<typeof setInterval> }>();
+		const send = (type: number, id: number, payload: Uint8Array) => {
+			const p = Buffer.alloc(5 + payload.length);
+			p[0] = type; p.writeUInt32LE(id, 1); p.set(payload, 5);
+			ws.send(p);
+		};
+		const stop = (id: number) => { clearInterval(streams.get(id)?.timer); streams.delete(id); };
+		const ws = acceptWebSocket(req, socket, head, (m) => {
+			const id = m.readUInt32LE(1);
+			if (m[0] === 0x01) {
+				const host = m.subarray(8).toString();
+				let at = 0;
+				const timer = setInterval(() => {
+					if (streams.get(id)!.paused) return;
+					const n = Math.min(64 * 1024, total - at);
+					send(0x02, id, Uint8Array.from({ length: n }, (_, i) => (at + i) % 251));
+					at += n;
+					seen.sent.set(host, at);
+					if (at === total) { stop(id); send(0x04, id, Uint8Array.of(0x02)); }
+				}, 1);
+				timers.add(timer);
+				streams.set(id, { host, paused: false, timer });
+			} else if (m[0] === 0xf0 || m[0] === 0xf1) {
+				const st = streams.get(id);
+				seen.control.push(`0x${m[0].toString(16)} ${st?.host}`);
+				if (st) st.paused = m[0] === 0xf0;
+			} else if (m[0] === 0x04) stop(id);
+		}, () => {});
+		send(0x03, 0, Uint8Array.from([128, 0, 0, 0, ...(flags === undefined ? [] : [flags])]));
+	});
+	await new Promise<void>((r) => http.listen(0, "127.0.0.1", r));
+	const b = wispBackend(`ws://127.0.0.1:${(http.address() as AddressInfo).port}/`);
+	try {
+		await fn(b, seen);
+	} finally {
+		b.close();
+		for (const t of timers) clearInterval(t);
+		http.closeAllConnections();
+		http.close();
+	}
+}
+
+/** A guest that opens a connection and acknowledges nothing until `read()`, which takes the rest and checks it. */
+async function slowGuest(b: NetBackend, host: string) {
+	const { stack, out } = mkStack(b);
+	const dst = ip4((await b.lookup(host))[0]!);
+	stack.send(tcp(40010, dst, 80, 1, 0, 2, undefined, [2, 4, 0x05, 0xb4]));
+	await until(() => out.length >= 1);
+	let rcv = (out.shift()!.seq! + 1) >>> 0;
+	stack.send(tcp(40010, dst, 80, 2, rcv, 16));
+	const conn = [...stack.tcp.values()][0]!;
+	const read = async () => {
+		let got = 0, fin = false;
+		await until(() => {
+			for (const r of out.splice(0)) {
+				assert.ok(!(r.flags! & 4), "no reset");
+				if (r.seq !== rcv) continue; // sent again after the RTO, or a window probe
+				for (const x of r.payload) if (x !== got++ % 251) assert.fail(`wrong byte at ${got - 1}`);
+				rcv = (rcv + r.payload.length) >>> 0;
+				if (r.flags! & 1) { fin = true; rcv = (rcv + 1) >>> 0; }
+			}
+			stack.send(tcp(40010, dst, 80, 2, rcv, 16));
+			return fin;
+		}, 20000);
+		return got;
+	};
+	return { stack, queued: () => conn.sendq.length, read };
+}
+
+test("Wisp backend: a guest that stops reading pauses the server, and the download resumes intact", async () => {
+	const total = 8 << 20;
+	await withDownloads(total, 0x01, async (b, seen) => {
+		const g = await slowGuest(b, "slow.test");
+		await until(() => seen.control.length > 0);
+		await new Promise((r) => setTimeout(r, 100)); // what was on its way arrives
+		assert.deepEqual(seen.control, ["0xf0 slow.test"]);
+		const queued = g.queued();
+		assert.ok(queued >= 512 * 1024 && queued < 3 << 20, `${queued} bytes queued`);
+		await new Promise((r) => setTimeout(r, 200));
+		assert.equal(g.queued(), queued, "nothing more arrives while paused");
+		// Another stream on the same WebSocket is not held up.
+		const other = await slowGuest(b, "fast.test");
+		assert.equal(await other.read(), total);
+		assert.equal(g.queued(), queued);
+		other.stack.close();
+		assert.equal(await g.read(), total);
+		assert.ok(seen.control.includes("0xf1 slow.test"));
+		g.stack.close();
+	});
+});
+
+test("Wisp backend: a server that does not offer PAUSE is never sent one", async () => {
+	for (const flags of [undefined, 0x02]) {
+		await withDownloads(2 << 20, flags, async (b, seen) => {
+			const g = await slowGuest(b, "slow.test");
+			await until(() => g.queued() === 2 << 20);
+			assert.equal(await g.read(), 2 << 20);
+			assert.deepEqual(seen.control, []);
+			g.stack.close();
+		});
+	}
+});
+
+test("Wisp backend: pause() before the WebSocket is up holds the stream; repeats send nothing", async () => {
+	await withDownloads(64 * 1024, 0x01, async (b, seen) => {
+		const c = collect(b, "early.test", 80);
+		c.h.pause();
+		c.h.pause();
+		await until(() => seen.control.length === 1);
+		c.h.resume();
+		c.h.resume();
+		assert.equal(await c.closed, null);
+		assert.equal(seen.sent.get("early.test"), 64 * 1024);
+		c.h.pause(); // closed: nothing to send
+		await new Promise((r) => setTimeout(r, 20));
+		assert.deepEqual(seen.control, ["0xf0 early.test", "0xf1 early.test"]);
+	});
+});
+
 test("Wisp backend: the fake address table evicts the least recently used name; a lookup option replaces it", async () => {
 	const b = wispBackend("ws://127.0.0.1:1/");
 	const [first] = await b.lookup("n0.test");
